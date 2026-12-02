@@ -1,18 +1,29 @@
 #!/usr/bin/env python3
 """
 SWG Uprising - Installer & Official Launcher Wrapper (CachyOS / SteamOS)
-Version: 2.1.0
+Version: 2.1.1
 
 Self-contained setup wizard and launcher wrapper for Star Wars Galaxies Uprising
 on CachyOS and SteamOS. Extracts retail SWG ISOs, provisions DXVK 2.3 (x32)
 and Wine registry overrides, unpacks or installs the Electron-based Uprising
-Launcher, enforces borderless windowed + multi-instance client settings, and
-launches via Wine (default), umu-run (Proton), or Lutris.
+Launcher, enforces borderless windowed + multi-instance client settings,
+creates an application menu & Desktop shortcut using the Uprising Launcher
+icon, and launches via Wine (default), umu-run (Proton), or Lutris.
 """
 
 # ==============================================================================
 # CHANGELOG / VERSION HISTORY
 # ==============================================================================
+#
+# [2.1.1] - 2026-12-02
+#   Added:
+#     - Automatic `.desktop` shortcut creation in `~/.local/share/applications/`
+#       and `~/Desktop/` during `--setup` and via the `--create-shortcut` flag.
+#     - Pure-Python PE resource icon extractor (`extract_launcher_icon`) that
+#       pulls the highest-resolution embedded PNG icon directly from
+#       `Uprising Launcher.exe` into `~/.local/share/icons/swg-uprising.png`
+#       (with fallback to bundled `.png`/`.ico` assets) and binds it to the
+#       generated `.desktop` shortcut.
 #
 # [2.1.0] - 2026-12-02
 #   Changed:
@@ -23,24 +34,15 @@ launches via Wine (default), umu-run (Proton), or Lutris.
 #       and initial setup wizard) so multi-box `SWGEmu.exe` instances share a
 #       single `wineserver` natively without container locking.
 #     - Replaced Tauri/WebView2 runtime provisioning with Electron Chromium CLI
-#       flags (`ELECTRON_CLI_FLAGS`) matching the official Uprising Launcher,
-#       and removed unrelated launcher binary names from discovery.
+#       flags (`ELECTRON_CLI_FLAGS`) matching the official Uprising Launcher.
 #   Fixed:
 #     - Enforced `windowed=1` and `borderlessWindow=1` alongside
 #       `allowMultipleInstances=true` in `user.cfg` across both `C:/SWG` and
-#       `AppData/Local/Uprising/Client` to prevent SWGEmu's desktop-border
-#       fullscreen fallback popup.
-#     - Propagated DXVK 2.3 (`d3d9.dll`, `dxgi.dll`, `dxvk.conf`) from `C:/SWG`
-#       into the Uprising Launcher's `Client` folder so `SWGEmu.exe` uses Vulkan
-#       rendering automatically.
-#     - Added loop-safe `AppData/Local/Uprising` profile bridging when migrating
-#       prefixes between `wine` and `umu`/Proton, plus stale Electron
-#       `Singleton*` lock cleanup before launcher startup.
+#       `AppData/Local/Uprising/Client`.
+#     - Propagated DXVK 2.3 (`d3d9.dll`, `dxgi.dll`, `dxvk.conf`) into the
+#       Uprising Launcher's `Client` folder and added loop-safe profile bridging.
 #   Added:
-#     - `--play`, `--instances N`, and `--delay` CLI options to launch one or
-#       more borderless `SWGEmu.exe` clients directly without opening the launcher.
-#     - `--prefix` and `--fix-registry` CLI options for non-interactive prefix
-#       targeting and registry maintenance.
+#     - `--play`, `--instances N`, `--delay`, `--prefix`, and `--fix-registry`.
 #
 # [2.0.1] - 2026-12-02
 #   Changed:
@@ -63,6 +65,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -71,7 +74,7 @@ import time
 from typing import Sequence
 import urllib.request
 
-__version__ = "2.1.0"
+__version__ = "2.1.1"
 
 # Upstream tool & runtime URLs
 WINE_PORTABLE_URL = "https://github.com/Kron4ek/Wine-Builds/releases/download/9.0/wine-9.0-staging-amd64.tar.xz"
@@ -100,6 +103,7 @@ VALID_LAUNCHER_NAMES = {
 }
 
 DEFAULT_LUTRIS_SLUG = "star-wars-galaxies-uprising"
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 # ---------------------------------------------------------------------------
@@ -776,6 +780,177 @@ def provision_dxvk_and_configs(client_dir: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Desktop Shortcut & Launcher Icon Extraction
+# ---------------------------------------------------------------------------
+
+
+def extract_launcher_icon(exe_path: Path, icon_base: Path) -> Path | None:
+    """
+    Scans a Windows PE executable (`Uprising Launcher.exe`) for embedded PNG icon
+    resources and writes the highest-resolution square PNG stream to `<icon_base>.png`.
+    Falls back to loose `.png` or `.ico` icon files alongside the executable.
+    """
+    if not exe_path.is_file():
+        return None
+
+    dest_png = icon_base.with_suffix(".png")
+    try:
+        data = exe_path.read_bytes()
+    except OSError:
+        data = b""
+
+    best_dim = 0
+    best_blob: bytes | None = None
+    search_pos = 0
+
+    while data:
+        start = data.find(PNG_SIGNATURE, search_pos)
+        if start == -1:
+            break
+        search_pos = start + len(PNG_SIGNATURE)
+
+        # Need at least signature (8) + IHDR length/type/data/crc (25)
+        if start + 33 > len(data):
+            break
+        ihdr_len, ihdr_type = struct.unpack(">I4s", data[start + 8 : start + 16])
+        if ihdr_len != 13 or ihdr_type != b"IHDR":
+            continue
+
+        width, height = struct.unpack(">II", data[start + 16 : start + 24])
+        if width != height or not (32 <= width <= 1024):
+            continue
+
+        # Walk PNG chunks to locate the exact end of the IEND chunk
+        pos = start + 8
+        valid_end = -1
+        while pos + 12 <= len(data):
+            chunk_len, chunk_type = struct.unpack(">I4s", data[pos : pos + 8])
+            next_pos = pos + 12 + chunk_len
+            if next_pos > len(data):
+                break
+            if chunk_type == b"IEND" and chunk_len == 0:
+                valid_end = next_pos
+                break
+            pos = next_pos
+
+        if valid_end != -1 and width >= best_dim:
+            best_dim = width
+            best_blob = data[start:valid_end]
+
+    if best_blob:
+        dest_png.parent.mkdir(parents=True, exist_ok=True)
+        dest_png.write_bytes(best_blob)
+        return dest_png
+
+    # Fallback 1: loose PNG assets in the launcher directory
+    for candidate in sorted(exe_path.parent.rglob("*.png")):
+        if "icon" in candidate.name.lower() or "logo" in candidate.name.lower():
+            dest_png.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(candidate, dest_png)
+            return dest_png
+
+    # Fallback 2: loose ICO asset in the launcher directory
+    for candidate in sorted(exe_path.parent.rglob("*.ico")):
+        dest_ico = icon_base.with_suffix(".ico")
+        dest_ico.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(candidate, dest_ico)
+        return dest_ico
+
+    return None
+
+
+def resolve_desktop_dir() -> Path | None:
+    """Resolves the user's XDG Desktop directory if it exists."""
+    xdg_bin = shutil.which("xdg-user-dir")
+    if xdg_bin:
+        res = subprocess.run(
+            [xdg_bin, "DESKTOP"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        )
+        out = res.stdout.strip()
+        if out:
+            candidate = Path(out).expanduser()
+            if candidate.is_dir():
+                return candidate
+
+    fallback = Path.home() / "Desktop"
+    return fallback if fallback.is_dir() else None
+
+
+def format_desktop_exec(path: Path) -> str:
+    s = str(path.resolve())
+    return f'"{s}"' if " " in s else s
+
+
+def create_desktop_shortcuts(cfg: RunnerConfig, client_dir: Path, script_path: Path) -> None:
+    """Creates application menu and Desktop `.desktop` launchers with the Uprising Launcher icon."""
+    launcher_str = cfg.launcher_exe or find_uprising_launcher(cfg)
+    launcher_path = Path(launcher_str) if launcher_str else None
+
+    user_icon_base = Path.home() / ".local/share/icons/swg-uprising"
+    icon_path: Path | None = None
+
+    if launcher_path:
+        icon_path = extract_launcher_icon(launcher_path, user_icon_base)
+        if icon_path and icon_path.is_file():
+            shutil.copy2(icon_path, client_dir / icon_path.name)
+
+    if not icon_path:
+        for ext in (".png", ".ico"):
+            existing_user = user_icon_base.with_suffix(ext)
+            existing_local = client_dir / f"swg-uprising{ext}"
+            if existing_user.is_file():
+                icon_path = existing_user
+                break
+            if existing_local.is_file():
+                icon_path = existing_local
+                break
+
+    target_script = script_path.resolve()
+    work_dir = client_dir.resolve()
+
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=SWG Uprising",
+        "Comment=Star Wars Galaxies Uprising",
+        f"Exec={format_desktop_exec(target_script)}",
+        f"Path={work_dir}",
+        "Terminal=false",
+        "Categories=Game;",
+        "StartupWMClass=Uprising Launcher.exe",
+    ]
+    if icon_path:
+        lines.insert(6, f"Icon={icon_path}")
+
+    desktop_content = "\n".join(lines) + "\n"
+    destinations: list[Path] = []
+
+    apps_dir = Path.home() / ".local/share/applications"
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    destinations.append(apps_dir / "swg-uprising.desktop")
+
+    desktop_dir = resolve_desktop_dir()
+    if desktop_dir:
+        destinations.append(desktop_dir / "swg-uprising.desktop")
+
+    for dest in destinations:
+        dest.write_text(desktop_content, encoding="utf-8")
+        dest.chmod(0o755)
+        print(f"==> Created shortcut: {dest}")
+
+    if icon_path:
+        print(f"==> Installed launcher icon: {icon_path}")
+
+    update_db = shutil.which("update-desktop-database")
+    if update_db:
+        subprocess.run([update_db, str(apps_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+# ---------------------------------------------------------------------------
 # Setup Wizard & Launch Routines
 # ---------------------------------------------------------------------------
 
@@ -847,6 +1022,8 @@ def run_initial_setup(
     if curr_script != dest_script:
         shutil.copy2(curr_script, dest_script)
         dest_script.chmod(0o755)
+
+    create_desktop_shortcuts(cfg, client_dir, dest_script)
 
     return client_dir, cfg
 
@@ -968,6 +1145,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--play", action="store_true", help="Bypass the launcher and launch SWGEmu.exe directly")
     parser.add_argument("--instances", type=int, default=1, help="Number of SWGEmu.exe instances to launch with --play (default: 1)")
     parser.add_argument("--delay", type=float, default=2.0, help="Seconds between launching multiple instances (default: 2.0)")
+    parser.add_argument("--create-shortcut", action="store_true", help="Create/update Desktop and application menu shortcuts with launcher icon")
     parser.add_argument("--fix-registry", action="store_true", help="Re-apply Wine DLL and window registry overrides")
     parser.add_argument("--extract-isos", action="store_true", help="Re-extract retail SWG ISOs into C:/SWG")
     parser.add_argument("--reinstall-launcher", action="store_true", help="Re-unpack/install a new launcher setup .exe")
@@ -988,6 +1166,8 @@ def main() -> None:
             force_isos=args.extract_isos,
             runner_override=args.runner,
         )
+        if args.create_shortcut:
+            return
     else:
         client_dir = script_dir
         cfg = RunnerConfig.load(cfg_file)
@@ -1007,6 +1187,11 @@ def main() -> None:
         cfg.launcher_exe = find_uprising_launcher(cfg)
         if cfg_file.exists():
             cfg.save(cfg_file)
+        create_desktop_shortcuts(cfg, client_dir, Path(__file__).resolve())
+
+    if args.create_shortcut:
+        create_desktop_shortcuts(cfg, client_dir, Path(__file__).resolve())
+        return
 
     if args.play or args.instances > 1:
         launch_game_instances(cfg, client_dir, instances=args.instances, stagger_seconds=args.delay)
