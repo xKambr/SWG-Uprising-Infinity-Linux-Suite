@@ -16,7 +16,7 @@ Unified, all-in-one Python installer and official launcher wrappers for **SWG Up
 ## Usage Instructions
 
 ### 1. First-Time Setup
-1. **Enable Execution:** Right-click the script file (`uprising_2.0.1.py` or `infinity_2.0.1.py`), select **Properties > Permissions**, and check **Allow executing file as program** (or run `chmod +x <script_name>.py`).
+1. **Enable Execution:** Right-click the script file (`uprising_2.x.x.py` or `infinity_2.x.x.py`), select **Properties > Permissions**, and check **Allow executing file as program** (or run `chmod +x <script_name>.py`).
 2. **Open Terminal:** Right-click inside the folder containing the script and select **Open in Terminal**.
 3. **Run the Setup Wizard:** Execute `./<script_name>.py` and follow the prompts to set your Wine prefix path (default: `~/Games/SWG-Uprising` or `~/Games/SWG-Infinity`), select your runner (`umu`, `wine`, or `lutris`), extract your 3 retail SWG ISOs, and point to the downloaded community launcher installer (`.exe`).
 4. **Subsequent Launches:** Once initialized, the script copies itself and `runner_config.json` into `drive_c/SWG/`. Run it directly from there (or add it as a Non-Steam Game in Steam) to launch straight into the official launcher.
