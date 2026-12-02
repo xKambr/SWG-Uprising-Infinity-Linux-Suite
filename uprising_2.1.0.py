@@ -1,47 +1,58 @@
 #!/usr/bin/env python3
 """
 SWG Uprising - Installer & Official Launcher Wrapper (CachyOS / SteamOS)
-Version: 2.0.1
+Version: 2.1.0
 
-Extracts retail SWG ISOs, provisions DXVK/Wine overrides & optional WebView2
-Fixed Runtime, unpacks or installs the official Uprising Launcher, and launches
-it via umu-run (Proton), Wine, or Lutris with Tauri/WebView2 software
-compositing flags.
+Self-contained setup wizard and launcher wrapper for Star Wars Galaxies Uprising
+on CachyOS and SteamOS. Extracts retail SWG ISOs, provisions DXVK 2.3 (x32)
+and Wine registry overrides, unpacks or installs the Electron-based Uprising
+Launcher, enforces borderless windowed + multi-instance client settings, and
+launches via Wine (default), umu-run (Proton), or Lutris.
 """
 
 # ==============================================================================
 # CHANGELOG / VERSION HISTORY
 # ==============================================================================
 #
-# [2.0.1] - 2026-12-01
+# [2.1.0] - 2026-12-02
 #   Changed:
-#     - Reverted virtual desktop overrides and restored `HKCU\Software\Wine\X11 Driver\Managed = N`
-#       so WebView2 `<select>` dropdowns render above the native borderless launcher window.
-#     - Hardened `WEBVIEW2_BROWSER_ARGS` (`--disable-dev-shm-usage`, `--disable-background-networking`,
-#       `--disable-component-update`) and added automatic `wineserver -k` teardown on launcher
-#       exit so lingering `msedgewebview2.exe` workers cannot hang or leave frozen X11 frames.
+#     - Refactored full codebase into modular, single-responsibility sections with
+#       strict type annotations, centralized CLI argument parsing, and unified
+#       client/launcher discovery.
+#     - Kept `wine` as the default compatibility layer (`RunnerConfig.runner_type`
+#       and initial setup wizard) so multi-box `SWGEmu.exe` instances share a
+#       single `wineserver` natively without container locking.
+#     - Replaced Tauri/WebView2 runtime provisioning with Electron Chromium CLI
+#       flags (`ELECTRON_CLI_FLAGS`) matching the official Uprising Launcher,
+#       and removed unrelated launcher binary names from discovery.
+#   Fixed:
+#     - Enforced `windowed=1` and `borderlessWindow=1` alongside
+#       `allowMultipleInstances=true` in `user.cfg` across both `C:/SWG` and
+#       `AppData/Local/Uprising/Client` to prevent SWGEmu's desktop-border
+#       fullscreen fallback popup.
+#     - Propagated DXVK 2.3 (`d3d9.dll`, `dxgi.dll`, `dxvk.conf`) from `C:/SWG`
+#       into the Uprising Launcher's `Client` folder so `SWGEmu.exe` uses Vulkan
+#       rendering automatically.
+#     - Added loop-safe `AppData/Local/Uprising` profile bridging when migrating
+#       prefixes between `wine` and `umu`/Proton, plus stale Electron
+#       `Singleton*` lock cleanup before launcher startup.
+#   Added:
+#     - `--play`, `--instances N`, and `--delay` CLI options to launch one or
+#       more borderless `SWGEmu.exe` clients directly without opening the launcher.
+#     - `--prefix` and `--fix-registry` CLI options for non-interactive prefix
+#       targeting and registry maintenance.
+#
+# [2.0.1] - 2026-12-02
+#   Changed:
+#     - Reverted to 2.0.0 baseline architecture and set `wine` as default runner.
 #
 # [2.0.0] - 2026-12-01
 #   Added:
-#     - `__version__ = "2.0.0"` and CLI `--version` flag.
-#     - `RunnerConfig` dataclass for typed JSON config persistence and path resolution.
-#     - `--provision-webview2` CLI flag (replaces hardcoded early-return stub in `ensure_webview2`).
-#     - Structured version history / changelog section.
-#   Changed:
-#     - Migrated filesystem operations from `os.path` / `glob` to `pathlib.Path`.
-#     - Replaced hardcoded `/tmp/...` staging paths with context-managed `tempfile.TemporaryDirectory()`.
-#     - Consolidated duplicated `umu-run` / `wine` environment and execution logic into
-#       `build_runner_env()` and `run_in_prefix()`.
-#     - Eliminated `shell=True` pipe execution when extracting `.pkg.tar.zst` archives on SteamOS.
-#     - Self-copy during initial setup now dynamically uses `Path(__file__).name` instead of
-#       hardcoding `"uprising_2.py"`.
+#     - `__version__`, `--version` flag, `RunnerConfig` dataclass, and `pathlib`
+#       migration.
 #
 # [1.0.0] - Legacy Baseline
 #   - Initial CachyOS / SteamOS installer and wrapper for SWG Uprising.
-#   - Automated retail 3-disc ISO extraction (`7z` + `unshield` -> `.tre` deployment).
-#   - Provisioned DXVK 2.3 (x32), `dxvk.conf`, `user.cfg`, and Wine registry DLL overrides.
-#   - Supported `umu-run` (Proton), `wine`, and `lutris` backends with Tauri/WebView2 software
-#     compositing flags.
 # ==============================================================================
 
 from __future__ import annotations
@@ -56,33 +67,27 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+from typing import Sequence
 import urllib.request
 
-__version__ = "2.0.1"
+__version__ = "2.1.0"
 
-# External dependency URLs
+# Upstream tool & runtime URLs
 WINE_PORTABLE_URL = "https://github.com/Kron4ek/Wine-Builds/releases/download/9.0/wine-9.0-staging-amd64.tar.xz"
 DXVK_URL = "https://github.com/doitsujin/dxvk/releases/download/v2.3/dxvk-2.3.tar.gz"
 SEVENZIP_URL = "https://www.7-zip.org/a/7z2408-linux-x64.tar.xz"
 OPENSSL11_URL = "https://archive.archlinux.org/packages/o/openssl-1.1/openssl-1.1-1.1.1.w-1-x86_64.pkg.tar.zst"
 UNSHIELD_URL = "https://archive.archlinux.org/packages/u/unshield/unshield-1.5.1-1-x86_64.pkg.tar.zst"
-WEBVIEW2_NUGET_URL = "https://www.nuget.org/api/v2/package/WebView2.Runtime.X64/131.0.2903.112"
 
 HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "Accept": "*/*",
 }
 
-WEBVIEW2_BROWSER_ARGS = (
-    "--no-sandbox --disable-gpu --disable-gpu-compositing "
-    "--disable-dev-shm-usage --disable-background-networking "
-    "--disable-component-update --disable-renderer-accessibility "
-    "--disable-features=msWebOOUI,msPdfOOUI,WinUseBrowserDropTarget"
-)
-
-TAURI_CLI_FLAGS = [
+# Electron / Chromium flags for the official Uprising Launcher
+ELECTRON_CLI_FLAGS = [
     "--no-sandbox",
-    "--disable-gpu-sandbox",
     "--disable-gpu",
     "--disable-gpu-compositing",
     "--disable-dev-shm-usage",
@@ -90,23 +95,27 @@ TAURI_CLI_FLAGS = [
 
 VALID_LAUNCHER_NAMES = {
     "uprising launcher.exe",
-    "infinity launcher.exe",
-    "swg infinity launcher.exe",
     "swg uprising launcher.exe",
     "uprising-launcher.exe",
 }
 
+DEFAULT_LUTRIS_SLUG = "star-wars-galaxies-uprising"
+
+
+# ---------------------------------------------------------------------------
+# Configuration Model
+# ---------------------------------------------------------------------------
+
 
 @dataclass
 class RunnerConfig:
-    runner_type: str = "umu"
+    runner_type: str = "wine"
     wine_bin: str = "wine"
     wine_prefix: str = str(Path.home() / "Games" / "SWG-Uprising")
     launcher_exe: str = ""
     lutris_slug: str = ""
     proton_path: str = ""
     is_steamos: bool = False
-    provision_webview2: bool = False
 
     @classmethod
     def load(cls, path: Path) -> RunnerConfig:
@@ -123,6 +132,7 @@ class RunnerConfig:
 
     @property
     def drive_c(self) -> Path:
+        """Resolves drive_c across both standard Wine prefixes and Proton/umu pfx layouts."""
         pfx_drive = self.prefix_path / "pfx" / "drive_c"
         if self.runner_type.lower() == "umu" or pfx_drive.is_dir():
             return pfx_drive
@@ -130,6 +140,7 @@ class RunnerConfig:
 
     @property
     def effective_wineprefix(self) -> Path:
+        """Returns the directory containing system.reg / user.reg / drive_c for Wine."""
         pfx = self.prefix_path / "pfx"
         if self.runner_type.lower() == "umu" or pfx.is_dir():
             return pfx
@@ -137,7 +148,7 @@ class RunnerConfig:
 
 
 # ---------------------------------------------------------------------------
-# System & Environment Helpers
+# Platform & Runner Helpers
 # ---------------------------------------------------------------------------
 
 
@@ -148,12 +159,21 @@ def is_steamos() -> bool:
     return False
 
 
+def resolve_umu_bin() -> str | None:
+    found = shutil.which("umu-run")
+    if found:
+        return found
+    local_umu = Path.home() / ".local/bin/umu-run"
+    return str(local_umu) if local_umu.is_file() else None
+
+
 def detect_default_proton_path() -> str:
     compat_dirs = [
         Path.home() / ".local/share/Steam/compatibilitytools.d",
         Path.home() / ".steam/root/compatibilitytools.d",
+        Path("/usr/share/steam/compatibilitytools.d"),
     ]
-    preferred = ("GE-Proton11-13", "GE-Proton11", "Proton-CachyOS", "UMU-Proton-10")
+    preferred = ("GE-Proton11-13", "GE-Proton11", "GE-Proton", "Proton-CachyOS", "UMU-Proton-10", "UMU-Proton")
     found: list[tuple[str, Path]] = []
 
     for compat_dir in compat_dirs:
@@ -170,6 +190,12 @@ def detect_default_proton_path() -> str:
     return str(found[0][1]) if found else ""
 
 
+def resolve_wine_bin(cfg: RunnerConfig) -> str:
+    if cfg.wine_bin and Path(cfg.wine_bin).is_file():
+        return cfg.wine_bin
+    return shutil.which(cfg.wine_bin or "wine") or shutil.which("wine") or "wine"
+
+
 def build_runner_env(cfg: RunnerConfig, extra_env: dict[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
     runner = cfg.runner_type.lower()
@@ -178,8 +204,9 @@ def build_runner_env(cfg: RunnerConfig, extra_env: dict[str, str] | None = None)
         env["WINEPREFIX"] = str(cfg.prefix_path)
         env.setdefault("GAMEID", "umu-default")
         env.setdefault("STORE", "none")
-        if cfg.proton_path:
-            env["PROTONPATH"] = str(Path(cfg.proton_path).expanduser())
+        proton = cfg.proton_path or detect_default_proton_path()
+        if proton:
+            env["PROTONPATH"] = str(Path(proton).expanduser())
     elif runner == "lutris":
         env["WINEPREFIX"] = str(cfg.prefix_path)
     else:
@@ -192,19 +219,20 @@ def build_runner_env(cfg: RunnerConfig, extra_env: dict[str, str] | None = None)
 
 def run_in_prefix(
     cfg: RunnerConfig,
-    win_args: list[str],
+    win_args: Sequence[str],
     extra_env: dict[str, str] | None = None,
     quiet: bool = True,
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[bytes]:
     runner = cfg.runner_type.lower()
     env = build_runner_env(cfg, extra_env)
     stdout = subprocess.DEVNULL if quiet else None
     stderr = subprocess.DEVNULL if quiet else None
 
-    if runner == "umu" and shutil.which("umu-run"):
-        cmd = ["umu-run", *win_args]
+    umu_bin = resolve_umu_bin() if runner == "umu" else None
+    if umu_bin:
+        cmd = [umu_bin, *win_args]
     else:
-        wine_bin = cfg.wine_bin or shutil.which("wine") or "wine"
+        wine_bin = resolve_wine_bin(cfg)
         if win_args and win_args[0] == "wineboot":
             wineboot = shutil.which("wineboot") or str(Path(wine_bin).with_name("wineboot"))
             cmd = [wineboot, *win_args[1:]]
@@ -214,18 +242,8 @@ def run_in_prefix(
     return subprocess.run(cmd, env=env, stdout=stdout, stderr=stderr, check=False)
 
 
-def cleanup_prefix_wineserver(cfg: RunnerConfig) -> None:
-    """Terminates lingering msedgewebview2.exe / wineserver processes after launcher exit."""
-    wine_bin = cfg.wine_bin or shutil.which("wine") or "wine"
-    wineserver = shutil.which("wineserver") or str(Path(wine_bin).with_name("wineserver"))
-    if shutil.which(wineserver) or Path(wineserver).is_file():
-        env = os.environ.copy()
-        env["WINEPREFIX"] = str(cfg.effective_wineprefix)
-        subprocess.run([wineserver, "-k"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-
-
 # ---------------------------------------------------------------------------
-# Dependency & Tool Provisioning
+# Dependency & Archive Tool Provisioning
 # ---------------------------------------------------------------------------
 
 
@@ -257,6 +275,7 @@ def extract_arch_pkg_zst(sevenzip: str, pkg_path: Path, dest_dir: Path) -> None:
 
 
 def ensure_wine_runner(steamos: bool) -> tuple[str, str]:
+    """Ensures a usable Wine binary is available (portable tarball on SteamOS, pacman on Arch/CachyOS)."""
     if steamos:
         runner_dir = Path.home() / ".local/share/wine-runners"
         runner_ver = "wine-9.0-staging-amd64"
@@ -264,6 +283,7 @@ def ensure_wine_runner(steamos: bool) -> tuple[str, str]:
         wineboot_bin = runner_dir / runner_ver / "bin/wineboot"
 
         if not wine_bin.is_file():
+            print(f"==> Downloading portable Wine ({runner_ver}) for SteamOS...")
             runner_dir.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory() as tmp:
                 tar_tmp = Path(tmp) / f"{runner_ver}.tar.xz"
@@ -288,6 +308,7 @@ def ensure_wine_runner(steamos: bool) -> tuple[str, str]:
 
 
 def ensure_iso_tools(steamos: bool) -> tuple[str, str]:
+    """Ensures 7z and unshield are available for archive and ISO extraction."""
     local_bin = Path.home() / ".local/bin"
     local_lib = Path.home() / ".local/lib"
     local_bin.mkdir(parents=True, exist_ok=True)
@@ -351,9 +372,10 @@ def ensure_iso_tools(steamos: bool) -> tuple[str, str]:
 
 
 def find_or_prompt_iso(disc_num: int, search_dir: Path) -> Path:
-    for root, _, files in os.walk(search_dir):
+    for root, dirs, files in os.walk(search_dir):
         rel_depth = len(Path(root).relative_to(search_dir).parts)
         if rel_depth > 2:
+            dirs[:] = []
             continue
         for fname in sorted(files):
             low = fname.lower()
@@ -445,7 +467,7 @@ def extract_retail_isos(client_dir: Path, search_dir: Path, steamos: bool) -> No
 
 
 # ---------------------------------------------------------------------------
-# Prefix, DXVK, WebView2 & Launcher Provisioning
+# Prefix, Registry & Profile Management
 # ---------------------------------------------------------------------------
 
 
@@ -457,20 +479,25 @@ def set_dll_override(cfg: RunnerConfig, dll: str, mode: str, app_exe: str | None
     run_in_prefix(cfg, ["reg", "add", reg_key, "/v", dll, "/d", mode, "/f"])
 
 
-def apply_popup_zorder_fix(cfg: RunnerConfig) -> None:
-    """Uses unmanaged X11 mode so WebView2 dropdowns render on top, and clears any virtual desktop."""
+def apply_window_overrides(cfg: RunnerConfig) -> None:
+    """Ensures X11 window management is enabled and no virtual desktop traps multiple SWGEmu windows."""
     run_in_prefix(
         cfg,
-        ["reg", "add", r"HKCU\Software\Wine\X11 Driver", "/v", "Managed", "/d", "N", "/f"],
+        ["reg", "add", r"HKCU\Software\Wine\X11 Driver", "/v", "Managed", "/d", "Y", "/f"],
     )
     run_in_prefix(
         cfg,
-        [
-            "reg", "delete",
-            r"HKCU\Software\Wine\AppDefaults\Uprising Launcher.exe\Explorer",
-            "/v", "Desktop", "/f",
-        ],
+        ["reg", "delete", r"HKCU\Software\Wine\Explorer", "/v", "Desktop", "/f"],
     )
+    for exe_name in ("Uprising Launcher.exe", "SWGEmu.exe", "SwgClient_r.exe", "SwgClient.exe"):
+        run_in_prefix(
+            cfg,
+            [
+                "reg", "delete",
+                rf"HKCU\Software\Wine\AppDefaults\{exe_name}\Explorer",
+                "/v", "Desktop", "/f",
+            ],
+        )
 
 
 def init_prefix_overrides(cfg: RunnerConfig) -> None:
@@ -480,61 +507,63 @@ def init_prefix_overrides(cfg: RunnerConfig) -> None:
     for dll in ("dinput8", "d3d9"):
         set_dll_override(cfg, dll, "native,builtin")
 
-    for dll in ("d3d11", "dxgi"):
-        set_dll_override(cfg, dll, "builtin", app_exe="msedgewebview2.exe")
-
-    apply_popup_zorder_fix(cfg)
+    apply_window_overrides(cfg)
 
 
-def ensure_webview2(cfg: RunnerConfig) -> str:
-    if not cfg.provision_webview2:
-        return ""
+def clear_stale_electron_locks(cfg: RunnerConfig) -> None:
+    """Removes leftover Chromium Singleton* lock files so a prior force-close never blocks launcher startup."""
+    users_dir = cfg.drive_c / "users"
+    if not users_dir.is_dir():
+        return
+    for lock_file in users_dir.glob("*/AppData/Roaming/uprising-launcher/Singleton*"):
+        try:
+            lock_file.unlink()
+        except OSError:
+            pass
 
-    drive_c = cfg.drive_c
-    wv2_dir = drive_c / "WebView2Runtime"
 
-    def find_wv2_win_path() -> str:
-        if wv2_dir.is_dir():
-            for exe in wv2_dir.rglob("*"):
-                if exe.is_file() and exe.name.lower() == "msedgewebview2.exe":
-                    rel = exe.parent.relative_to(drive_c)
-                    return "C:\\" + "\\".join(rel.parts)
-        return ""
+def ensure_profile_bridge(cfg: RunnerConfig) -> None:
+    """
+    Safely bridges AppData/Local/Uprising between `steamuser` and `$USER` if a prefix was
+    migrated between `umu`/Proton and `wine` where those user directories are distinct.
+    Heals broken symlinks and never creates self-referential loops.
+    """
+    users_dir = cfg.drive_c / "users"
+    steam_user = users_dir / "steamuser"
+    host_user = users_dir / os.environ.get("USER", "")
 
-    existing = find_wv2_win_path()
-    if existing:
-        return existing
+    if not steam_user.is_dir() or not host_user.is_dir():
+        return
 
-    sevenzip, _ = ensure_iso_tools(cfg.is_steamos)
-    wv2_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        if steam_user.resolve() == host_user.resolve():
+            return
+    except OSError:
+        return
 
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        nupkg_path = tmp_path / "webview2.nupkg"
-        unpacked_dir = tmp_path / "unpacked"
-        unpacked_dir.mkdir()
+    if cfg.runner_type.lower() == "umu":
+        src_user, dst_user = host_user, steam_user
+    else:
+        src_user, dst_user = steam_user, host_user
 
-        print("==> Downloading & extracting WebView2 Runtime (131.0.2903.112) into C:\\WebView2Runtime...")
-        download_file(WEBVIEW2_NUGET_URL, nupkg_path)
-        subprocess.run(
-            [sevenzip, "x", "-y", f"-o{unpacked_dir}", str(nupkg_path)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
-        )
+    src_uprising = src_user / "AppData/Local/Uprising"
+    dst_local = dst_user / "AppData/Local"
+    dst_uprising = dst_local / "Uprising"
 
-        src_dir = next(
-            (exe.parent for exe in unpacked_dir.rglob("*") if exe.is_file() and exe.name.lower() == "msedgewebview2.exe"),
-            None,
-        )
-        if not src_dir:
-            sys.exit("Error: msedgewebview2.exe not found inside downloaded WebView2 package.")
-        shutil.copytree(src_dir, wv2_dir, dirs_exist_ok=True)
+    if dst_uprising.is_symlink():
+        try:
+            dst_uprising.resolve(strict=True)
+        except OSError:
+            dst_uprising.unlink(missing_ok=True)
 
-    for dll in ("d3d11", "dxgi"):
-        set_dll_override(cfg, dll, "builtin", app_exe="msedgewebview2.exe")
+    if src_uprising.is_dir() and not dst_uprising.exists():
+        dst_local.mkdir(parents=True, exist_ok=True)
+        dst_uprising.symlink_to(src_uprising)
 
-    return find_wv2_win_path()
+
+# ---------------------------------------------------------------------------
+# Launcher & Client Discovery / Provisioning
+# ---------------------------------------------------------------------------
 
 
 def find_uprising_launcher(cfg: RunnerConfig) -> str:
@@ -550,7 +579,6 @@ def find_uprising_launcher(cfg: RunnerConfig) -> str:
         drive_c / "Program Files/Uprising Launcher",
         drive_c / "Program Files (x86)/Uprising Launcher",
         drive_c / "Program Files/SWG Uprising",
-        drive_c / "Games/SWGInfinity",
         drive_c / "users",
     ]
 
@@ -567,6 +595,47 @@ def find_uprising_launcher(cfg: RunnerConfig) -> str:
 
     newest = max(set(candidates), key=lambda p: p.stat().st_mtime)
     return str(newest)
+
+
+def find_uprising_client_dir(cfg: RunnerConfig, fallback_dir: Path | None = None) -> Path | None:
+    """Locates the directory containing SWGEmu.exe installed by the Uprising Launcher."""
+    drive_c = cfg.drive_c
+    host_user = os.environ.get("USER", "")
+    preferred_rel = (
+        [
+            Path(f"users/{host_user}/AppData/Local/Uprising/Client"),
+            Path("users/steamuser/AppData/Local/Uprising/Client"),
+        ]
+        if cfg.runner_type.lower() != "umu"
+        else [
+            Path("users/steamuser/AppData/Local/Uprising/Client"),
+            Path(f"users/{host_user}/AppData/Local/Uprising/Client"),
+        ]
+    )
+
+    for rel in preferred_rel:
+        candidate = drive_c / rel
+        if (candidate / "SWGEmu.exe").is_file():
+            return candidate
+
+    users_dir = drive_c / "users"
+    if users_dir.is_dir():
+        for exe in users_dir.glob("*/AppData/Local/Uprising/Client/SWGEmu.exe"):
+            return exe.parent
+
+    if drive_c.is_dir():
+        for root, dirs, files in os.walk(drive_c):
+            rel_depth = len(Path(root).relative_to(drive_c).parts)
+            if rel_depth > 6:
+                dirs[:] = []
+                continue
+            for fname in files:
+                if fname.lower() == "swgemu.exe":
+                    return Path(root)
+
+    if fallback_dir and (fallback_dir / "SWGEmu.exe").is_file():
+        return fallback_dir
+    return None
 
 
 def install_uprising_launcher(cfg: RunnerConfig) -> None:
@@ -621,9 +690,72 @@ def install_uprising_launcher(cfg: RunnerConfig) -> None:
     run_in_prefix(cfg, [str(setup_exe)], quiet=False)
 
 
-# ---------------------------------------------------------------------------
-# Setup Wizard & Launch Routine
-# ---------------------------------------------------------------------------
+def sync_client_configs(target_dir: Path, dxvk_source_dir: Path | None = None) -> None:
+    """
+    Ensures user.cfg enables multi-boxing (`allowMultipleInstances=true`) and borderless
+    windowed mode (`windowed=1`, `borderlessWindow=1`) so SWGEmu never falls back to
+    fullscreen with a desktop-border resolution error, and propagates DXVK files.
+    """
+    if not target_dir.is_dir():
+        return
+
+    if dxvk_source_dir and dxvk_source_dir.resolve() != target_dir.resolve():
+        for fname in ("d3d9.dll", "dxgi.dll", "dxvk.conf"):
+            src = dxvk_source_dir / fname
+            dst = target_dir / fname
+            if src.is_file() and not dst.exists():
+                shutil.copy2(src, dst)
+
+    dxvk_conf = target_dir / "dxvk.conf"
+    if not dxvk_conf.exists():
+        dxvk_conf.write_text(
+            "d3d9.forceWindowedMode = true\nd3d9.disableModeSwitch = true\n",
+            encoding="utf-8",
+        )
+
+    user_cfg = target_dir / "user.cfg"
+    if not user_cfg.exists():
+        user_cfg.write_text(
+            "[SwgClient]\nallowMultipleInstances=true\n\n[ClientGraphics]\nwindowed=1\nborderlessWindow=1\n",
+            encoding="utf-8",
+        )
+        return
+
+    raw_lines = user_cfg.read_text(encoding="utf-8", errors="ignore").splitlines()
+    has_swgclient = any(ln.strip().lower() == "[swgclient]" for ln in raw_lines)
+    has_graphics = any(ln.strip().lower() == "[clientgraphics]" for ln in raw_lines)
+    has_multi = any(ln.strip().lower().startswith("allowmultipleinstances") for ln in raw_lines)
+    has_windowed = any(ln.strip().lower().startswith("windowed") for ln in raw_lines)
+    has_borderless = any(ln.strip().lower().startswith("borderlesswindow") for ln in raw_lines)
+
+    out_lines: list[str] = []
+    for ln in raw_lines:
+        low = ln.strip().lower()
+        if low.startswith("allowmultipleinstances"):
+            out_lines.append("allowMultipleInstances=true")
+        elif low.startswith("windowed"):
+            out_lines.append("windowed=1")
+        elif low.startswith("borderlesswindow"):
+            out_lines.append("borderlessWindow=1")
+        else:
+            out_lines.append(ln)
+            if low == "[swgclient]" and not has_multi:
+                out_lines.append("allowMultipleInstances=true")
+                has_multi = True
+            elif low == "[clientgraphics]":
+                if not has_windowed:
+                    out_lines.append("windowed=1")
+                    has_windowed = True
+                if not has_borderless:
+                    out_lines.append("borderlessWindow=1")
+                    has_borderless = True
+
+    if not has_swgclient:
+        out_lines = ["[SwgClient]", "allowMultipleInstances=true", ""] + out_lines
+    if not has_graphics:
+        out_lines.extend(["", "[ClientGraphics]", "windowed=1", "borderlessWindow=1"])
+
+    user_cfg.write_text("\n".join(out_lines).strip() + "\n", encoding="utf-8")
 
 
 def provision_dxvk_and_configs(client_dir: Path) -> None:
@@ -640,43 +772,41 @@ def provision_dxvk_and_configs(client_dir: Path) -> None:
             if src.exists():
                 shutil.copy2(src, client_dir / dll)
 
-    (client_dir / "dxvk.conf").write_text(
-        "d3d9.forceWindowedMode = true\nd3d9.disableModeSwitch = true\n",
-        encoding="utf-8",
-    )
+    sync_client_configs(client_dir)
 
-    user_cfg = client_dir / "user.cfg"
-    if not user_cfg.exists():
-        user_cfg.write_text(
-            "[SwgClient]\nallowMultipleInstances=true\n\n[ClientGraphics]\nwindowed=1\nborderlessWindow=0\n",
-            encoding="utf-8",
-        )
+
+# ---------------------------------------------------------------------------
+# Setup Wizard & Launch Routines
+# ---------------------------------------------------------------------------
 
 
 def run_initial_setup(
     script_source_dir: Path,
+    prefix_override: str | None = None,
     force_isos: bool = False,
     runner_override: str | None = None,
-    provision_wv2: bool = False,
 ) -> tuple[Path, RunnerConfig]:
     steamos = is_steamos()
     wine_bin, _ = ensure_wine_runner(steamos)
 
     default_prefix = str(Path.home() / "Games/SWG-Uprising")
-    entered = input(f"\nEnter prefix destination path [{default_prefix}]: ").strip()
-    prefix = str(Path(entered or default_prefix).expanduser())
+    if prefix_override:
+        prefix = str(Path(prefix_override).expanduser())
+    else:
+        entered = input(f"\nEnter prefix destination path [{default_prefix}]: ").strip()
+        prefix = str(Path(entered or default_prefix).expanduser())
 
-    default_runner = "umu" if shutil.which("umu-run") else "wine"
+    default_runner = "wine"
     runner_type = (
         runner_override
-        or input(f"Compatibility layer to launch with [umu / wine / lutris] (default: {default_runner}): ").strip().lower()
+        or input(f"Compatibility layer to launch with [wine / umu / lutris] (default: {default_runner}): ").strip().lower()
         or default_runner
     )
 
     lutris_slug = ""
     proton_path = ""
     if runner_type == "lutris":
-        lutris_slug = input("Lutris game slug [star-wars-galaxies-uprising]: ").strip() or "star-wars-galaxies-uprising"
+        lutris_slug = input(f"Lutris game slug [{DEFAULT_LUTRIS_SLUG}]: ").strip() or DEFAULT_LUTRIS_SLUG
     elif runner_type == "umu":
         detected_proton = detect_default_proton_path()
         prompt_hint = f" [{detected_proton}]" if detected_proton else " (leave blank for default)"
@@ -690,12 +820,10 @@ def run_initial_setup(
         lutris_slug=lutris_slug,
         proton_path=proton_path,
         is_steamos=steamos,
-        provision_webview2=provision_wv2,
     )
 
     print(f"==> Initializing prefix at {prefix}...")
     init_prefix_overrides(cfg)
-    ensure_webview2(cfg)
 
     client_dir = cfg.drive_c / "SWG"
     client_dir.mkdir(parents=True, exist_ok=True)
@@ -723,10 +851,20 @@ def run_initial_setup(
     return client_dir, cfg
 
 
+def prepare_runtime_state(cfg: RunnerConfig, client_dir: Path) -> None:
+    """Synchronizes profile paths, Electron lock cleanup, DXVK, and borderless multi-box configs."""
+    ensure_profile_bridge(cfg)
+    clear_stale_electron_locks(cfg)
+    sync_client_configs(client_dir)
+
+    uprising_client = find_uprising_client_dir(cfg)
+    if uprising_client:
+        sync_client_configs(uprising_client, dxvk_source_dir=client_dir)
+
+
 def launch_official_launcher(cfg: RunnerConfig, client_dir: Path) -> None:
+    prepare_runtime_state(cfg, client_dir)
     runner_type = cfg.runner_type.lower()
-    apply_popup_zorder_fix(cfg)
-    wv2_win_dir = ensure_webview2(cfg)
     launcher_exe = find_uprising_launcher(cfg)
 
     if not launcher_exe or not Path(launcher_exe).is_file():
@@ -735,8 +873,16 @@ def launch_official_launcher(cfg: RunnerConfig, client_dir: Path) -> None:
         if not launcher_exe:
             sys.exit("Error: Uprising Launcher executable still not found after installation.")
 
+    cfg_updated = False
     if cfg.launcher_exe != launcher_exe:
         cfg.launcher_exe = launcher_exe
+        cfg_updated = True
+    if runner_type == "umu" and not cfg.proton_path:
+        detected = detect_default_proton_path()
+        if detected:
+            cfg.proton_path = detected
+            cfg_updated = True
+    if cfg_updated:
         cfg_file = client_dir / "runner_config.json"
         if cfg_file.exists():
             cfg.save(cfg_file)
@@ -744,57 +890,103 @@ def launch_official_launcher(cfg: RunnerConfig, client_dir: Path) -> None:
     extra_env = {
         "PROTON_USE_XALIA": "0",
         "WINEDEBUG": "-all,+err",
-        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS": WEBVIEW2_BROWSER_ARGS,
     }
-    if wv2_win_dir:
-        extra_env["WEBVIEW2_BROWSER_EXECUTABLE_FOLDER"] = wv2_win_dir
-
     env = build_runner_env(cfg, extra_env)
+    cli_flags = ELECTRON_CLI_FLAGS if Path(launcher_exe).name.lower() in VALID_LAUNCHER_NAMES else []
 
-    try:
-        if runner_type == "lutris":
-            lutris_bin = shutil.which("lutris")
-            if not lutris_bin:
-                sys.exit("Error: 'lutris' binary not found in PATH.")
-            slug = cfg.lutris_slug or "star-wars-galaxies-uprising"
-            print(f"==> Launching via Lutris ({slug})...")
-            subprocess.run([lutris_bin, f"lutris:rungame/{slug}"], env=env, check=False)
-            return
+    if runner_type == "lutris":
+        lutris_bin = shutil.which("lutris")
+        if not lutris_bin:
+            sys.exit("Error: 'lutris' binary not found in PATH.")
+        slug = cfg.lutris_slug or DEFAULT_LUTRIS_SLUG
+        print(f"==> Launching via Lutris ({slug})...")
+        subprocess.run([lutris_bin, f"lutris:rungame/{slug}"], env=env, check=False)
+        return
 
-        if runner_type == "umu":
-            umu_bin = shutil.which("umu-run")
-            if not umu_bin:
-                sys.exit("Error: 'umu-run' not found in PATH (install umu-launcher or switch runner to 'wine').")
-            print(f"==> Launching via umu-run: {launcher_exe}")
-            subprocess.run([umu_bin, launcher_exe, *TAURI_CLI_FLAGS], env=env, check=False)
-            return
+    if runner_type == "umu":
+        umu_bin = resolve_umu_bin()
+        if not umu_bin:
+            sys.exit("Error: 'umu-run' not found in PATH or ~/.local/bin (install umu-launcher or use '--runner wine').")
+        print(f"==> Launching via umu-run: {launcher_exe}")
+        subprocess.run([umu_bin, launcher_exe, *cli_flags], env=env, check=False)
+        return
 
-        wine_bin = cfg.wine_bin or shutil.which("wine") or "wine"
-        print(f"==> Launching via Wine ({wine_bin}): {launcher_exe}")
-        subprocess.run([wine_bin, launcher_exe, *TAURI_CLI_FLAGS], env=env, check=False)
-    finally:
-        cleanup_prefix_wineserver(cfg)
+    wine_bin = resolve_wine_bin(cfg)
+    print(f"==> Launching via Wine ({wine_bin}): {launcher_exe}")
+    subprocess.run([wine_bin, launcher_exe, *cli_flags], env=env, check=False)
+
+
+def launch_game_instances(
+    cfg: RunnerConfig,
+    client_dir: Path,
+    instances: int = 1,
+    stagger_seconds: float = 2.0,
+) -> None:
+    """Launches one or more borderless SWGEmu.exe instances directly without opening the launcher."""
+    prepare_runtime_state(cfg, client_dir)
+    game_dir = find_uprising_client_dir(cfg, fallback_dir=client_dir)
+    if not game_dir or not (game_dir / "SWGEmu.exe").is_file():
+        sys.exit("Error: SWGEmu.exe not found. Run the launcher first and click INSTALL CLIENT.")
+
+    runner_type = cfg.runner_type.lower()
+    count = max(1, instances)
+    delay = max(0.0, stagger_seconds)
+    env = build_runner_env(cfg, {"PROTON_USE_XALIA": "0", "WINEDEBUG": "-all,+err"})
+
+    if runner_type == "umu":
+        umu_bin = resolve_umu_bin()
+        if not umu_bin:
+            sys.exit("Error: 'umu-run' not found in PATH or ~/.local/bin.")
+        if count == 1:
+            print(f"==> Launching SWGEmu.exe via umu-run in {game_dir}...")
+            subprocess.Popen([umu_bin, str(game_dir / "SWGEmu.exe")], cwd=game_dir, env=env)
+        else:
+            wait_sec = max(1, int(round(delay)))
+            chain = f' && timeout /t {wait_sec} /nobreak >nul && '.join(['start "" SWGEmu.exe'] * count)
+            print(f"==> Launching {count} SWGEmu.exe instances via umu-run in {game_dir}...")
+            subprocess.Popen([umu_bin, "cmd", "/c", chain], cwd=game_dir, env=env)
+        return
+
+    wine_bin = resolve_wine_bin(cfg)
+    for idx in range(count):
+        print(f"==> Launching SWGEmu.exe ({idx + 1}/{count}) via Wine ({wine_bin}) in {game_dir}...")
+        subprocess.Popen([wine_bin, "SWGEmu.exe"], cwd=game_dir, env=env)
+        if idx + 1 < count and delay > 0:
+            time.sleep(delay)
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="SWG Uprising Official Launcher & Multi-Box Wrapper")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--setup", action="store_true", help="Run prefix/ISO/launcher setup wizard")
+    parser.add_argument("--prefix", help="Override Wine prefix path during setup")
+    parser.add_argument("--play", action="store_true", help="Bypass the launcher and launch SWGEmu.exe directly")
+    parser.add_argument("--instances", type=int, default=1, help="Number of SWGEmu.exe instances to launch with --play (default: 1)")
+    parser.add_argument("--delay", type=float, default=2.0, help="Seconds between launching multiple instances (default: 2.0)")
+    parser.add_argument("--fix-registry", action="store_true", help="Re-apply Wine DLL and window registry overrides")
+    parser.add_argument("--extract-isos", action="store_true", help="Re-extract retail SWG ISOs into C:/SWG")
+    parser.add_argument("--reinstall-launcher", action="store_true", help="Re-unpack/install a new launcher setup .exe")
+    parser.add_argument("--runner", choices=["wine", "umu", "lutris"], help="Override compatibility layer for this launch")
+    parser.add_argument("--provision-webview2", action="store_true", help=argparse.SUPPRESS)
+    return parser.parse_args()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="SWG Uprising Official Launcher Wrapper")
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("--setup", action="store_true", help="Run prefix/ISO/launcher setup wizard")
-    parser.add_argument("--extract-isos", action="store_true", help="Re-extract retail SWG ISOs into C:\\SWG")
-    parser.add_argument("--reinstall-launcher", action="store_true", help="Re-unpack/install a new launcher setup .exe")
-    parser.add_argument("--provision-webview2", action="store_true", help="Download and configure standalone WebView2 Runtime")
-    parser.add_argument("--runner", choices=["wine", "umu", "lutris"], help="Override compatibility layer for this launch")
-    args = parser.parse_args()
-
+    args = parse_args()
     script_dir = Path(__file__).resolve().parent
     cfg_file = script_dir / "runner_config.json"
 
     if args.setup or not cfg_file.exists():
         client_dir, cfg = run_initial_setup(
             script_dir,
+            prefix_override=args.prefix,
             force_isos=args.extract_isos,
             runner_override=args.runner,
-            provision_wv2=args.provision_webview2,
         )
     else:
         client_dir = script_dir
@@ -802,15 +994,23 @@ def main() -> None:
         if args.extract_isos:
             extract_retail_isos(client_dir, script_dir, is_steamos())
 
-    if args.runner:
+    if args.runner and cfg.runner_type != args.runner:
         cfg.runner_type = args.runner
-    if args.provision_webview2:
-        cfg.provision_webview2 = True
+        if cfg_file.exists():
+            cfg.save(cfg_file)
+
+    if args.fix_registry:
+        init_prefix_overrides(cfg)
 
     if args.reinstall_launcher:
         install_uprising_launcher(cfg)
         cfg.launcher_exe = find_uprising_launcher(cfg)
-        cfg.save(client_dir / "runner_config.json")
+        if cfg_file.exists():
+            cfg.save(cfg_file)
+
+    if args.play or args.instances > 1:
+        launch_game_instances(cfg, client_dir, instances=args.instances, stagger_seconds=args.delay)
+        return
 
     launch_official_launcher(cfg, client_dir)
 
