@@ -1,26 +1,36 @@
 # Star Wars Galaxies (SWG) Linux & Handheld Launchers
 
-All-in-one Python scripts designed to handle setup, retail ISO extraction, auto-patching, authentication handshakes, and launching for **SWG Uprising** and **SWG Infinity** across SteamOS (Steam Deck) and CachyOS / Arch Linux environments.
+Unified, all-in-one Python installer and official launcher wrappers for **SWG Uprising** and **SWG Infinity**. Both scripts automatically detect **SteamOS (Steam Deck)** and **CachyOS / Arch Linux** environments to provision dependencies, extract retail `.tre` archives from the 3-disc ISOs, configure DXVK/Wine overrides, and launch the official community launchers via `umu-run` (Proton), Wine, or Lutris.
 
 ---
 
 ## Script Directory & Overview
 
-| Script Name | Target Platform | Community / Server | Key Features & Implementation |
+| Script Name | Target Platforms | Community / Server | Key Features & Implementation |
 | :--- | :--- | :--- | :--- |
-| `infinity-CachyOS.py` | CachyOS / Arch Linux | SWG Infinity | • Native `pacman` integration for Wine, Gecko, Mono, and ISO tools (`p7zip`, `unshield`)<br>• NestJS REST API authentication & JWT session tokens<br>• Automated manifest patcher with MD5 verification |
-| `infinity-SteamOS.py` | SteamOS / Steam Deck | SWG Infinity | • Immutable filesystem safe<br>• Fetches portable Wine builds and static extraction tools into user space (`~/.local`)<br>• Handles NestJS session authentication & live client file updates |
-| `uprising-CachyOS.py` | CachyOS / Arch Linux | SWG Uprising | • Native `pacman` tooling<br>• Wayland / Gamescope resolution safety fallbacks<br>• Custom SOE protocol authentication and UDP packet handshake handling |
-| `uprising-SteamOS.py` | SteamOS / Steam Deck | SWG Uprising | • Designed for Steam Deck Game Mode / SteamOS<br>• Portable Wine runtimes & local library provisioning<br>• SOE login packet builder, CRC validator, and custom live-channel patcher |
+| `uprising_2.py` | SteamOS (Steam Deck)<br>& CachyOS / Arch Linux | SWG Uprising | • Automatic OS detection: installs native packages via `pacman` on Arch/CachyOS or deploys portable Wine 9.0, `7zz`, `unshield`, and `openssl-1.1` to `~/.local` on immutable SteamOS<br>• 3-disc retail ISO extraction & `.tre` deployment<br>• Provisions DXVK 2.3 (`x32`), `dxvk.conf`, and multi-instance `user.cfg`<br>• Unpacks/installs & wraps the official Uprising Launcher with Tauri/WebView2 software compositing flags, X11 popup z-order handling (`Managed = N`), and clean `wineserver` teardown |
+| `infinity_2.py` | SteamOS (Steam Deck)<br>& CachyOS / Arch Linux | SWG Infinity | • Automatic OS detection (`pacman` on Arch/CachyOS; immutable-safe `~/.local` user-space provisioning on SteamOS)<br>• 3-disc retail ISO extraction & `.tre` deployment<br>• Provisions DXVK 2.3 (`x32`), `dxvk.conf`, multi-instance `user.cfg`, and WebView2 Fixed Runtime (`131.0.2903.112`)<br>• Unpacks/installs & wraps the official Infinity Launcher with `wineserver` cleanup guarded against active multi-box `SwgClient` instances |
 
 ---
 
-### Usage Instructions
-Enable Execution: Right-click the script file, select Properties > Permissions, and check Allow executing file as program.
+## Usage Instructions
 
-Open Terminal: Right-click inside the folder containing the script and select Open in Terminal.
+### 1. First-Time Setup
+1. **Enable Execution:** Right-click the script file (`uprising_2.py` or `infinity_2.py`), select **Properties > Permissions**, and check **Allow executing file as program** (or run `chmod +x <script_name.py>`).
+2. **Open Terminal:** Right-click inside the folder containing the script and select **Open in Terminal**.
+3. **Run the Setup Wizard:** Execute `./<script_name.py>` and follow the prompts to set your Wine prefix path (default: `~/Games/SWG-Uprising` or `~/Games/SWG-Infinity`), select your runner (`umu`, `wine`, or `lutris`), extract your 3 retail SWG ISOs, and point to the downloaded community launcher installer (`.exe`).
+4. **Subsequent Launches:** Once initialized, the script copies itself and `runner_config.json` into `drive_c/SWG/`. Run it directly from there (or add it as a Non-Steam Game in Steam) to launch straight into the official launcher.
 
-Run the Script: Type ./<script_name.py> and press Enter.
+### 2. Command-Line Options
+
+| Flag | Description |
+| :--- | :--- |
+| `--setup` | Re-run the interactive prefix, runner, ISO, and launcher setup wizard |
+| `--runner {umu,wine,lutris}` | Override the configured compatibility runner for the current launch |
+| `--extract-isos` | Re-extract retail SWG ISOs into `drive_c/SWG` |
+| `--reinstall-launcher` | Re-unpack or run the installer for an updated launcher setup `.exe` |
+| `--version` | Display the current script version |
+
 ---
 
 ## Acknowledgments
