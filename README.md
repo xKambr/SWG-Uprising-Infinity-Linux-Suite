@@ -31,6 +31,9 @@ Unified, all-in-one Python installer and official launcher wrappers for **SWG Up
 | `--reinstall-launcher` | Re-unpack or run the installer for an updated launcher setup `.exe` |
 | `--version` | Display the current script version |
 
+
+### 3. Known Issues
+1. Launcher drop-down menus require use of arrow keys as the menus are drawn behind the launcher window currently.
 ---
 
 ## Acknowledgments
