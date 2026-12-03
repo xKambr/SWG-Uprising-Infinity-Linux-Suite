@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 SWG Uprising - Installer & Official Launcher Wrapper (CachyOS / SteamOS)
-Version: 2.1.1
+Version: 2.1.2
 
 Self-contained setup wizard and launcher wrapper for Star Wars Galaxies Uprising
 on CachyOS and SteamOS. Extracts retail SWG ISOs, provisions DXVK 2.3 (x32)
@@ -14,6 +14,15 @@ icon, and launches via Wine (default), umu-run (Proton), or Lutris.
 # ==============================================================================
 # CHANGELOG / VERSION HISTORY
 # ==============================================================================
+#
+# [2.1.2] - 2026-12-02
+#   Fixed:
+#     - Fixed Electron `Uncaught Exception: Error: open EISDIR` in `new Socket`
+#       (`createWritableStdioStream`) when launching via `.desktop` shortcuts
+#       (`Terminal=false`). KDE/systemd attaches GUI process stdout/stderr to a
+#       Unix domain socket, which Wine exposes as a pipe handle that crashes
+#       Node's stderr bootstrap. Added `open_safe_stdio()` to redirect non-TTY
+#       child stdio to a regular log file (`launcher.log`) or `/dev/null`.
 #
 # [2.1.1] - 2026-12-02
 #   Added:
@@ -71,10 +80,10 @@ import sys
 import tarfile
 import tempfile
 import time
-from typing import Sequence
+from typing import BinaryIO, Sequence
 import urllib.request
 
-__version__ = "2.1.1"
+__version__ = "2.1.2"
 
 # Upstream tool & runtime URLs
 WINE_PORTABLE_URL = "https://github.com/Kron4ek/Wine-Builds/releases/download/9.0/wine-9.0-staging-amd64.tar.xz"
@@ -200,6 +209,28 @@ def resolve_wine_bin(cfg: RunnerConfig) -> str:
     return shutil.which(cfg.wine_bin or "wine") or shutil.which("wine") or "wine"
 
 
+def open_safe_stdio(
+    log_path: Path | None = None,
+) -> tuple[int, int | BinaryIO | None, int | BinaryIO | None, BinaryIO | None]:
+    """
+    Returns (stdin, stdout, stderr, opened_file) safe for Wine/Electron processes.
+    When launched from a GUI `.desktop` file (`Terminal=false`), KDE/systemd attaches
+    stdout/stderr to a Unix domain socket, which Wine exposes as a broken pipe handle
+    and causes Electron/Node to crash with `Error: open EISDIR` in `new Socket`.
+    """
+    if getattr(sys.stdout, "isatty", lambda: False)() and getattr(sys.stderr, "isatty", lambda: False)():
+        return subprocess.DEVNULL, None, None, None
+
+    if log_path is not None:
+        try:
+            fh = log_path.open("wb")
+            return subprocess.DEVNULL, fh, fh, fh
+        except OSError:
+            pass
+
+    return subprocess.DEVNULL, subprocess.DEVNULL, subprocess.DEVNULL, None
+
+
 def build_runner_env(cfg: RunnerConfig, extra_env: dict[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
     runner = cfg.runner_type.lower()
@@ -229,8 +260,14 @@ def run_in_prefix(
 ) -> subprocess.CompletedProcess[bytes]:
     runner = cfg.runner_type.lower()
     env = build_runner_env(cfg, extra_env)
-    stdout = subprocess.DEVNULL if quiet else None
-    stderr = subprocess.DEVNULL if quiet else None
+
+    if quiet:
+        stdin_fd: int = subprocess.DEVNULL
+        stdout_fd: int | BinaryIO | None = subprocess.DEVNULL
+        stderr_fd: int | BinaryIO | None = subprocess.DEVNULL
+        log_fh: BinaryIO | None = None
+    else:
+        stdin_fd, stdout_fd, stderr_fd, log_fh = open_safe_stdio()
 
     umu_bin = resolve_umu_bin() if runner == "umu" else None
     if umu_bin:
@@ -243,7 +280,11 @@ def run_in_prefix(
         else:
             cmd = [wine_bin, *win_args]
 
-    return subprocess.run(cmd, env=env, stdout=stdout, stderr=stderr, check=False)
+    try:
+        return subprocess.run(cmd, env=env, stdin=stdin_fd, stdout=stdout_fd, stderr=stderr_fd, check=False)
+    finally:
+        if log_fh is not None:
+            log_fh.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1070,27 +1111,53 @@ def launch_official_launcher(cfg: RunnerConfig, client_dir: Path) -> None:
     }
     env = build_runner_env(cfg, extra_env)
     cli_flags = ELECTRON_CLI_FLAGS if Path(launcher_exe).name.lower() in VALID_LAUNCHER_NAMES else []
+    stdin_fd, stdout_fd, stderr_fd, log_fh = open_safe_stdio(client_dir / "launcher.log")
 
-    if runner_type == "lutris":
-        lutris_bin = shutil.which("lutris")
-        if not lutris_bin:
-            sys.exit("Error: 'lutris' binary not found in PATH.")
-        slug = cfg.lutris_slug or DEFAULT_LUTRIS_SLUG
-        print(f"==> Launching via Lutris ({slug})...")
-        subprocess.run([lutris_bin, f"lutris:rungame/{slug}"], env=env, check=False)
-        return
+    try:
+        if runner_type == "lutris":
+            lutris_bin = shutil.which("lutris")
+            if not lutris_bin:
+                sys.exit("Error: 'lutris' binary not found in PATH.")
+            slug = cfg.lutris_slug or DEFAULT_LUTRIS_SLUG
+            print(f"==> Launching via Lutris ({slug})...")
+            subprocess.run(
+                [lutris_bin, f"lutris:rungame/{slug}"],
+                env=env,
+                stdin=stdin_fd,
+                stdout=stdout_fd,
+                stderr=stderr_fd,
+                check=False,
+            )
+            return
 
-    if runner_type == "umu":
-        umu_bin = resolve_umu_bin()
-        if not umu_bin:
-            sys.exit("Error: 'umu-run' not found in PATH or ~/.local/bin (install umu-launcher or use '--runner wine').")
-        print(f"==> Launching via umu-run: {launcher_exe}")
-        subprocess.run([umu_bin, launcher_exe, *cli_flags], env=env, check=False)
-        return
+        if runner_type == "umu":
+            umu_bin = resolve_umu_bin()
+            if not umu_bin:
+                sys.exit("Error: 'umu-run' not found in PATH or ~/.local/bin (install umu-launcher or use '--runner wine').")
+            print(f"==> Launching via umu-run: {launcher_exe}")
+            subprocess.run(
+                [umu_bin, launcher_exe, *cli_flags],
+                env=env,
+                stdin=stdin_fd,
+                stdout=stdout_fd,
+                stderr=stderr_fd,
+                check=False,
+            )
+            return
 
-    wine_bin = resolve_wine_bin(cfg)
-    print(f"==> Launching via Wine ({wine_bin}): {launcher_exe}")
-    subprocess.run([wine_bin, launcher_exe, *cli_flags], env=env, check=False)
+        wine_bin = resolve_wine_bin(cfg)
+        print(f"==> Launching via Wine ({wine_bin}): {launcher_exe}")
+        subprocess.run(
+            [wine_bin, launcher_exe, *cli_flags],
+            env=env,
+            stdin=stdin_fd,
+            stdout=stdout_fd,
+            stderr=stderr_fd,
+            check=False,
+        )
+    finally:
+        if log_fh is not None:
+            log_fh.close()
 
 
 def launch_game_instances(
@@ -1109,27 +1176,53 @@ def launch_game_instances(
     count = max(1, instances)
     delay = max(0.0, stagger_seconds)
     env = build_runner_env(cfg, {"PROTON_USE_XALIA": "0", "WINEDEBUG": "-all,+err"})
+    stdin_fd, stdout_fd, stderr_fd, log_fh = open_safe_stdio(client_dir / "client.log")
 
-    if runner_type == "umu":
-        umu_bin = resolve_umu_bin()
-        if not umu_bin:
-            sys.exit("Error: 'umu-run' not found in PATH or ~/.local/bin.")
-        if count == 1:
-            print(f"==> Launching SWGEmu.exe via umu-run in {game_dir}...")
-            subprocess.Popen([umu_bin, str(game_dir / "SWGEmu.exe")], cwd=game_dir, env=env)
-        else:
-            wait_sec = max(1, int(round(delay)))
-            chain = f' && timeout /t {wait_sec} /nobreak >nul && '.join(['start "" SWGEmu.exe'] * count)
-            print(f"==> Launching {count} SWGEmu.exe instances via umu-run in {game_dir}...")
-            subprocess.Popen([umu_bin, "cmd", "/c", chain], cwd=game_dir, env=env)
-        return
+    try:
+        if runner_type == "umu":
+            umu_bin = resolve_umu_bin()
+            if not umu_bin:
+                sys.exit("Error: 'umu-run' not found in PATH or ~/.local/bin.")
+            if count == 1:
+                print(f"==> Launching SWGEmu.exe via umu-run in {game_dir}...")
+                subprocess.Popen(
+                    [umu_bin, str(game_dir / "SWGEmu.exe")],
+                    cwd=game_dir,
+                    env=env,
+                    stdin=stdin_fd,
+                    stdout=stdout_fd,
+                    stderr=stderr_fd,
+                )
+            else:
+                wait_sec = max(1, int(round(delay)))
+                chain = f' && timeout /t {wait_sec} /nobreak >nul && '.join(['start "" SWGEmu.exe'] * count)
+                print(f"==> Launching {count} SWGEmu.exe instances via umu-run in {game_dir}...")
+                subprocess.Popen(
+                    [umu_bin, "cmd", "/c", chain],
+                    cwd=game_dir,
+                    env=env,
+                    stdin=stdin_fd,
+                    stdout=stdout_fd,
+                    stderr=stderr_fd,
+                )
+            return
 
-    wine_bin = resolve_wine_bin(cfg)
-    for idx in range(count):
-        print(f"==> Launching SWGEmu.exe ({idx + 1}/{count}) via Wine ({wine_bin}) in {game_dir}...")
-        subprocess.Popen([wine_bin, "SWGEmu.exe"], cwd=game_dir, env=env)
-        if idx + 1 < count and delay > 0:
-            time.sleep(delay)
+        wine_bin = resolve_wine_bin(cfg)
+        for idx in range(count):
+            print(f"==> Launching SWGEmu.exe ({idx + 1}/{count}) via Wine ({wine_bin}) in {game_dir}...")
+            subprocess.Popen(
+                [wine_bin, "SWGEmu.exe"],
+                cwd=game_dir,
+                env=env,
+                stdin=stdin_fd,
+                stdout=stdout_fd,
+                stderr=stderr_fd,
+            )
+            if idx + 1 < count and delay > 0:
+                time.sleep(delay)
+    finally:
+        if log_fh is not None:
+            log_fh.close()
 
 
 # ---------------------------------------------------------------------------
