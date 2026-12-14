@@ -8,15 +8,15 @@ Unified, all-in-one Python installer and official launcher wrappers for **SWG Up
 
 | Script Name | Target Platforms | Community / Server | Key Features & Implementation |
 | :--- | :--- | :--- | :--- |
-| `uprising_2.x.x.py`<br>*(Current: `uprising_2.1.2.py`)* | SteamOS (Steam Deck)<br>& CachyOS / Arch Linux | SWG Uprising | • Automatic OS detection: installs native packages via `pacman` on Arch/CachyOS or deploys portable Wine 9.0, `7zz`, `unshield`, and `openssl-1.1` to `~/.local` on immutable SteamOS<br>• 3-disc retail ISO extraction & `.tre` deployment<br>• Provisions DXVK 2.3 (`x32`), `dxvk.conf`, and multi-instance `user.cfg`<br>• Unpacks/installs & wraps the official Uprising Launcher with Tauri/WebView2 software compositing flags, X11 popup z-order handling (`Managed = N`), and clean `wineserver` teardown |
-| `infinity_2.x.x.py`<br>*(Current: `infinity_2.2.0.py`)* | SteamOS (Steam Deck)<br>& CachyOS / Arch Linux | SWG Infinity | • Automatic OS detection (`pacman` on Arch/CachyOS; immutable-safe `~/.local` user-space provisioning on SteamOS)<br>• 3-disc retail ISO extraction & `.tre` deployment<br>• Provisions DXVK 2.3 (`x32`), `dxvk.conf`, multi-instance `user.cfg`, and WebView2 Fixed Runtime (`131.0.2903.112`)<br>• Unpacks/installs & wraps the official Infinity Launcher with `wineserver` cleanup guarded against active multi-box `SwgClient` instances |
+| `uprising.py`<br>*(Current: `v2.1.2`)* | SteamOS (Steam Deck)<br>& CachyOS / Arch Linux | SWG Uprising | • Automatic OS detection: installs native packages via `pacman` on Arch/CachyOS or deploys portable Wine 9.0, `7zz`, `unshield`, and `openssl-1.1` to `~/.local` on immutable SteamOS<br>• 3-disc retail ISO extraction & `.tre` deployment<br>• Provisions DXVK 2.3 (`x32`), `dxvk.conf`, and multi-instance `user.cfg`<br>• Unpacks/installs & wraps the official Uprising Launcher with Tauri/WebView2 software compositing flags, X11 popup z-order handling (`Managed = N`), and clean `wineserver` teardown |
+| `infinity.py`<br>*(Current: `v2.2.0`)* | SteamOS (Steam Deck)<br>& CachyOS / Arch Linux | SWG Infinity | • Automatic OS detection (`pacman` on Arch/CachyOS; immutable-safe `~/.local` user-space provisioning on SteamOS)<br>• 3-disc retail ISO extraction & `.tre` deployment<br>• Provisions DXVK 2.3 (`x32`), `dxvk.conf`, multi-instance `user.cfg`, and WebView2 Fixed Runtime (`131.0.2903.112`)<br>• Unpacks/installs & wraps the official Infinity Launcher with `wineserver` cleanup guarded against active multi-box `SwgClient` instances |
 
 ---
 
 ## Usage Instructions
 
 ### 1. First-Time Setup
-1. **Enable Execution:** Right-click the script file (`uprising_2.x.x.py` or `infinity_2.x.x.py`), select **Properties > Permissions**, and check **Allow executing file as program** (or run `chmod +x <script_name>.py`).
+1. **Enable Execution:** Right-click the script file (`uprising.py` or `infinity.py`), select **Properties > Permissions**, and check **Allow executing file as program** (or run `chmod +x <script_name>.py`).
 2. **Open Terminal:** Right-click inside the folder containing the script and select **Open in Terminal**.
 3. **Run the Setup Wizard:** Execute `./<script_name>.py` and follow the prompts to set your Wine prefix path (default: `~/Games/SWG-Uprising` or `~/Games/SWG-Infinity`), select your runner (`umu`, `wine`, or `lutris`), extract your 3 retail SWG ISOs, and point to the downloaded community launcher installer (`.exe`).
 4. **Subsequent Launches:** Once initialized, the script copies itself and `runner_config.json` into `drive_c/SWG/`. Run it directly from there (or add it as a Non-Steam Game in Steam) to launch straight into the official launcher.
