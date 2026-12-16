@@ -1,20 +1,39 @@
 #!/usr/bin/env python3
 """
 SWG Uprising - Installer & Official Launcher Wrapper (CachyOS / SteamOS)
-Version: 2.2.0
+Version: 2.3.0
 
 Self-contained setup wizard and launcher wrapper for Star Wars Galaxies Uprising
 on CachyOS and SteamOS. Extracts retail SWG ISOs, provisions Wine X11/DLL and
 registry overrides, unpacks or installs the Electron-based Uprising Launcher
-(both 32-bit Classic and 64-bit Preview), preserves the launcher's built-in
-DXVK v3.x renderer, enforces borderless windowed + multi-instance settings in
-`user.cfg` and `options.cfg`, creates application menu & Desktop shortcuts with
-the launcher icon, and launches via Wine (default), umu-run (Proton), or Lutris.
+(32-bit Classic, 64-bit Preview, or both side-by-side), preserves the launcher's
+built-in DXVK v3.x renderer, enforces borderless windowed + multi-instance
+settings in `user.cfg` and `options.cfg`, creates application menu & Desktop
+shortcuts with the launcher icon, and launches via Wine (default), umu-run
+(Proton), or Lutris.
 """
 
 # ==============================================================================
 # CHANGELOG / VERSION HISTORY
 # ==============================================================================
+#
+# [2.3.0] - 2026-12-15
+#   Added:
+#     - Side-by-side launcher choice during `--setup` and `--reinstall-launcher`:
+#       install 64-bit Preview, 32-bit Classic, or both in the same prefix, plus
+#       `--launcher {32,64,both}` CLI selection and dedicated dual `.desktop`
+#       shortcuts when both launchers are installed.
+#     - App-scoped `SwgClient_r.exe` DLL overrides (`d3dcompiler_47=native,builtin`,
+#       `vcruntime140=native,builtin`, `dinput8=builtin,native`) so Wine loads the
+#       64-bit client's bundled DLLs instead of `PE-Wine` builtins.
+#   Fixed:
+#     - Fixed 64-bit Preview client discovery and `user.cfg`/`options.cfg` sync for
+#       `AppData/Local/Uprising-NGE-Preview/Uprising/Client-NGE-x64/SwgClient_r.exe`
+#       (raised `os.walk` depth cap from 6 to 8 and bridged `Uprising-NGE-Preview`
+#       in `ensure_profile_bridge()`).
+#     - Fixed `find_uprising_launcher()` timestamp (`st_mtime`) collision so a
+#       classic `Uprising Launcher.exe` never hijacks `64 Bit Uprising Client.exe`
+#       (or vice versa) when both exist in the same prefix.
 #
 # [2.2.0] - 2026-12-14
 #   Fixed:
@@ -122,7 +141,7 @@ import time
 from typing import BinaryIO, Sequence
 import urllib.request
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 # Upstream tool & runtime URLs
 WINE_PORTABLE_URL = "https://github.com/Kron4ek/Wine-Builds/releases/download/9.0/wine-9.0-staging-amd64.tar.xz"
@@ -145,13 +164,18 @@ ELECTRON_CLI_FLAGS = [
     "--disable-dev-shm-usage",
 ]
 
-VALID_LAUNCHER_NAMES = {
+CLASSIC_LAUNCHER_NAMES = {
     "uprising launcher.exe",
-    "64 bit uprising client.exe",
     "swg uprising launcher.exe",
     "uprising-launcher.exe",
+}
+
+PREVIEW_64_LAUNCHER_NAMES = {
+    "64 bit uprising client.exe",
     "uprising-64-preview.exe",
 }
+
+VALID_LAUNCHER_NAMES = CLASSIC_LAUNCHER_NAMES | PREVIEW_64_LAUNCHER_NAMES
 
 UPRISING_ELECTRON_DATA_DIRS = (
     "uprising-launcher",
@@ -159,6 +183,22 @@ UPRISING_ELECTRON_DATA_DIRS = (
     "Uprising 64 Test Center",
     "Uprising 64 Development",
     "uprising-64-preview",
+)
+
+UPRISING_LOCAL_DATA_DIRS = (
+    "Uprising",
+    "Uprising-NGE-Preview",
+    "Uprising-64-Test-Center",
+    "Uprising-64-Development",
+)
+
+CLIENT_64_SPECS = (
+    ("AppData/Local/Uprising-NGE-Preview/Uprising/Client-NGE-x64", "SwgClient_r.exe"),
+    ("AppData/Local/Uprising/Client-NGE-x64", "SwgClient_r.exe"),
+)
+
+CLIENT_32_SPECS = (
+    ("AppData/Local/Uprising/Client", "SWGEmu.exe"),
 )
 
 DEFAULT_LUTRIS_SLUG = "star-wars-galaxies-uprising"
@@ -176,6 +216,9 @@ class RunnerConfig:
     wine_bin: str = "wine"
     wine_prefix: str = str(Path.home() / "Games" / "SWG-Uprising")
     launcher_exe: str = ""
+    launcher_32_exe: str = ""
+    launcher_64_exe: str = ""
+    default_launcher: str = ""
     lutris_slug: str = ""
     proton_path: str = ""
     is_steamos: bool = False
@@ -735,6 +778,11 @@ def build_uprising_reg_content() -> str:
         "[HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\SWGEmu.exe\\DllOverrides]",
         '"dinput8"="native,builtin"',
         "",
+        "[HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\SwgClient_r.exe\\DllOverrides]",
+        '"d3dcompiler_47"="native,builtin"',
+        '"vcruntime140"="native,builtin"',
+        '"dinput8"="builtin,native"',
+        "",
         "[HKEY_CURRENT_USER\\Software\\Wine\\X11 Driver]",
         '"Managed"="Y"',
         '"Decorated"="Y"',
@@ -819,8 +867,9 @@ def _bridge_dir_pair(src_dir: Path, dst_dir: Path) -> None:
 
 def ensure_profile_bridge(cfg: RunnerConfig) -> None:
     """
-    Safely bridges AppData/Local/Uprising and Electron Roaming userData between `steamuser`
-    and `$USER` if a prefix was migrated between `umu`/Proton and `wine`.
+    Safely bridges Uprising AppData/Local client directories and Electron Roaming
+    userData between `steamuser` and `$USER` if a prefix was migrated between
+    `umu`/Proton and `wine`.
     """
     users_dir = cfg.drive_c / "users"
     steam_user = users_dir / "steamuser"
@@ -840,7 +889,11 @@ def ensure_profile_bridge(cfg: RunnerConfig) -> None:
     else:
         src_user, dst_user = steam_user, host_user
 
-    _bridge_dir_pair(src_user / "AppData/Local/Uprising", dst_user / "AppData/Local/Uprising")
+    for local_dir in UPRISING_LOCAL_DATA_DIRS:
+        _bridge_dir_pair(
+            src_user / f"AppData/Local/{local_dir}",
+            dst_user / f"AppData/Local/{local_dir}",
+        )
     for data_dir in UPRISING_ELECTRON_DATA_DIRS:
         _bridge_dir_pair(
             src_user / f"AppData/Roaming/{data_dir}",
@@ -853,16 +906,30 @@ def ensure_profile_bridge(cfg: RunnerConfig) -> None:
 # ---------------------------------------------------------------------------
 
 
-def find_uprising_launcher(cfg: RunnerConfig) -> str:
-    drive_c = cfg.drive_c
-    candidates: list[Path] = []
+def normalize_launcher_variant(value: str | None) -> str:
+    raw = (value or "").strip().lower()
+    if raw in ("32", "32-bit", "32bit", "classic"):
+        return "32"
+    if raw in ("64", "64-bit", "64bit", "preview"):
+        return "64"
+    if raw == "both":
+        return "both"
+    return ""
 
-    if cfg.launcher_exe:
-        configured = Path(cfg.launcher_exe)
-        if configured.is_file():
-            candidates.append(configured)
 
-    search_roots = [
+def classify_launcher_variant(exe_path: str | Path) -> str:
+    p = Path(exe_path)
+    low = p.name.lower()
+    parent_low = p.parent.name.lower()
+    if low in PREVIEW_64_LAUNCHER_NAMES or "64 bit" in low or "64-bit" in low or "preview" in low:
+        return "64"
+    if "64 bit" in parent_low or "64-bit" in parent_low or "preview" in parent_low:
+        return "64"
+    return "32"
+
+
+def _launcher_search_roots(drive_c: Path) -> list[Path]:
+    return [
         drive_c / "Program Files/Uprising Launcher",
         drive_c / "Program Files/64 Bit Uprising Client",
         drive_c / "Program Files (x86)/Uprising Launcher",
@@ -870,12 +937,29 @@ def find_uprising_launcher(cfg: RunnerConfig) -> str:
         drive_c / "users",
     ]
 
-    for base in search_roots:
+
+def find_uprising_launcher_by_variant(cfg: RunnerConfig, variant: str) -> str:
+    target_var = normalize_launcher_variant(variant)
+    if target_var not in ("32", "64"):
+        return ""
+
+    drive_c = cfg.drive_c
+    valid_names = PREVIEW_64_LAUNCHER_NAMES if target_var == "64" else CLASSIC_LAUNCHER_NAMES
+    candidates: list[Path] = []
+
+    configured_str = cfg.launcher_64_exe if target_var == "64" else cfg.launcher_32_exe
+    for cand_str in (configured_str, cfg.launcher_exe):
+        if cand_str:
+            cand = Path(cand_str)
+            if cand.is_file() and classify_launcher_variant(cand) == target_var:
+                candidates.append(cand)
+
+    for base in _launcher_search_roots(drive_c):
         if not base.is_dir():
             continue
         for exe in base.rglob("*.exe"):
             low = exe.name.lower()
-            if low in VALID_LAUNCHER_NAMES and "setup" not in low and "uninstall" not in low:
+            if low in valid_names and "setup" not in low and "uninstall" not in low:
                 candidates.append(exe)
 
     if not candidates:
@@ -885,26 +969,123 @@ def find_uprising_launcher(cfg: RunnerConfig) -> str:
     return str(newest)
 
 
-def find_uprising_client_exe(cfg: RunnerConfig, fallback_dir: Path | None = None) -> Path | None:
+def sync_discovered_launchers(cfg: RunnerConfig) -> None:
+    """Refreshes 32-bit/64-bit launcher paths on disk and keeps default_launcher / launcher_exe consistent."""
+    found_32 = find_uprising_launcher_by_variant(cfg, "32")
+    found_64 = find_uprising_launcher_by_variant(cfg, "64")
+    cfg.launcher_32_exe = found_32
+    cfg.launcher_64_exe = found_64
+
+    default_var = normalize_launcher_variant(cfg.default_launcher)
+    if default_var not in ("32", "64"):
+        default_var = ""
+        if cfg.launcher_exe:
+            configured = Path(cfg.launcher_exe)
+            if configured.is_file():
+                inferred = classify_launcher_variant(configured)
+                if (inferred == "64" and found_64) or (inferred == "32" and found_32):
+                    default_var = inferred
+        if not default_var:
+            if found_64:
+                default_var = "64"
+            elif found_32:
+                default_var = "32"
+        cfg.default_launcher = default_var
+
+    if cfg.default_launcher == "64" and found_64:
+        cfg.launcher_exe = found_64
+    elif cfg.default_launcher == "32" and found_32:
+        cfg.launcher_exe = found_32
+    elif found_64:
+        cfg.launcher_exe = found_64
+    elif found_32:
+        cfg.launcher_exe = found_32
+    else:
+        cfg.launcher_exe = ""
+
+
+def find_uprising_launcher(cfg: RunnerConfig, variant: str | None = None) -> str:
+    if variant is not None:
+        norm = normalize_launcher_variant(variant)
+        if norm in ("32", "64"):
+            return find_uprising_launcher_by_variant(cfg, norm)
+        return ""
+
+    preferred = normalize_launcher_variant(cfg.default_launcher)
+    if preferred not in ("32", "64") and cfg.launcher_exe:
+        configured = Path(cfg.launcher_exe)
+        if configured.is_file():
+            preferred = classify_launcher_variant(configured)
+
+    if preferred in ("32", "64"):
+        pref_exe = find_uprising_launcher_by_variant(cfg, preferred)
+        if pref_exe:
+            return pref_exe
+
+    found_64 = find_uprising_launcher_by_variant(cfg, "64")
+    found_32 = find_uprising_launcher_by_variant(cfg, "32")
+    if found_64 and not found_32:
+        return found_64
+    if found_32 and not found_64:
+        return found_32
+    if found_64 and found_32:
+        newest = max((Path(found_64), Path(found_32)), key=lambda p: p.stat().st_mtime)
+        return str(newest)
+    return ""
+
+
+def find_uprising_client_exe(
+    cfg: RunnerConfig,
+    fallback_dir: Path | None = None,
+    variant: str | None = None,
+) -> Path | None:
     """Locates the active SWG Uprising client executable (`SWGEmu.exe` or `SwgClient_r.exe`)."""
     drive_c = cfg.drive_c
     host_user = os.environ.get("USER", "")
     user_order = [host_user, "steamuser"] if cfg.runner_type.lower() != "umu" else ["steamuser", host_user]
 
-    launcher_low = Path(cfg.launcher_exe).name.lower() if cfg.launcher_exe else ""
-    prefer_x64 = ("64 bit" in launcher_low) or ("preview" in launcher_low)
+    norm_var = normalize_launcher_variant(variant)
+    if norm_var not in ("32", "64"):
+        norm_var = ""
 
-    client_specs = (
-        [
-            ("AppData/Local/Uprising/Client-NGE-x64", "SwgClient_r.exe"),
-            ("AppData/Local/Uprising/Client", "SWGEmu.exe"),
-        ]
-        if prefer_x64
-        else [
-            ("AppData/Local/Uprising/Client", "SWGEmu.exe"),
-            ("AppData/Local/Uprising/Client-NGE-x64", "SwgClient_r.exe"),
-        ]
-    )
+    if norm_var == "64":
+        prefer_x64 = True
+        client_specs = list(CLIENT_64_SPECS)
+        target_names: tuple[str, ...] = ("swgclient_r.exe",)
+        fallback_names: tuple[str, ...] = ("SwgClient_r.exe",)
+        allow_x64 = True
+    elif norm_var == "32":
+        prefer_x64 = False
+        client_specs = list(CLIENT_32_SPECS)
+        target_names = ("swgemu.exe",)
+        fallback_names = ("SWGEmu.exe",)
+        allow_x64 = False
+    else:
+        default_var = normalize_launcher_variant(cfg.default_launcher)
+        launcher_low = Path(cfg.launcher_exe).name.lower() if cfg.launcher_exe else ""
+        prefer_x64 = (default_var == "64") or (
+            default_var != "32" and (("64 bit" in launcher_low) or ("preview" in launcher_low))
+        )
+        client_specs = [*CLIENT_64_SPECS, *CLIENT_32_SPECS] if prefer_x64 else [*CLIENT_32_SPECS, *CLIENT_64_SPECS]
+        target_names = ("swgclient_r.exe", "swgemu.exe") if prefer_x64 else ("swgemu.exe", "swgclient_r.exe")
+        fallback_names = ("SwgClient_r.exe", "SWGEmu.exe") if prefer_x64 else ("SWGEmu.exe", "SwgClient_r.exe")
+        allow_x64 = True
+
+    def _find_x64_glob() -> Path | None:
+        users_dir = drive_c / "users"
+        for user in user_order:
+            if not user:
+                continue
+            user_dir = users_dir / user
+            if user_dir.is_dir():
+                for exe in sorted(user_dir.glob("AppData/Local/*/Uprising/Client*/SwgClient_r.exe")):
+                    if exe.is_file():
+                        return exe
+        if users_dir.is_dir():
+            for exe in sorted(users_dir.glob("*/AppData/Local/*/Uprising/Client*/SwgClient_r.exe")):
+                if exe.is_file():
+                    return exe
+        return None
 
     for rel_dir, exe_name in client_specs:
         for user in user_order:
@@ -920,13 +1101,20 @@ def find_uprising_client_exe(cfg: RunnerConfig, fallback_dir: Path | None = None
             for exe in users_dir.glob(f"*/{rel_dir}/{exe_name}"):
                 if exe.is_file():
                     return exe
+            if prefer_x64 and exe_name == "SwgClient_r.exe" and rel_dir == CLIENT_64_SPECS[-1][0]:
+                glob_hit = _find_x64_glob()
+                if glob_hit:
+                    return glob_hit
+        if allow_x64 and not prefer_x64:
+            glob_hit = _find_x64_glob()
+            if glob_hit:
+                return glob_hit
 
     if drive_c.is_dir():
-        target_names = ("swgclient_r.exe", "swgemu.exe") if prefer_x64 else ("swgemu.exe", "swgclient_r.exe")
         found_by_name: dict[str, Path] = {}
         for root, dirs, files in os.walk(drive_c):
             rel_depth = len(Path(root).relative_to(drive_c).parts)
-            if rel_depth > 6:
+            if rel_depth > 8:
                 dirs[:] = []
                 continue
             for fname in files:
@@ -938,16 +1126,20 @@ def find_uprising_client_exe(cfg: RunnerConfig, fallback_dir: Path | None = None
                 return found_by_name[tname]
 
     if fallback_dir:
-        for exe_name in ("SwgClient_r.exe", "SWGEmu.exe"):
+        for exe_name in fallback_names:
             cand = fallback_dir / exe_name
             if cand.is_file():
                 return cand
     return None
 
 
-def find_uprising_client_dir(cfg: RunnerConfig, fallback_dir: Path | None = None) -> Path | None:
+def find_uprising_client_dir(
+    cfg: RunnerConfig,
+    fallback_dir: Path | None = None,
+    variant: str | None = None,
+) -> Path | None:
     """Locates the directory containing the Uprising client executable (`SWGEmu.exe` or `SwgClient_r.exe`)."""
-    exe = find_uprising_client_exe(cfg, fallback_dir=fallback_dir)
+    exe = find_uprising_client_exe(cfg, fallback_dir=fallback_dir, variant=variant)
     return exe.parent if exe else None
 
 
@@ -957,30 +1149,43 @@ def find_all_uprising_client_dirs(cfg: RunnerConfig) -> list[Path]:
     seen: set[Path] = set()
     users_dir = cfg.drive_c / "users"
     if users_dir.is_dir():
-        for rel_dir, exe_name in (
-            ("AppData/Local/Uprising/Client", "SWGEmu.exe"),
-            ("AppData/Local/Uprising/Client-NGE-x64", "SwgClient_r.exe"),
-        ):
+        for rel_dir, exe_name in (*CLIENT_32_SPECS, *CLIENT_64_SPECS):
             for exe in users_dir.glob(f"*/{rel_dir}/{exe_name}"):
                 resolved = exe.parent.resolve()
                 if resolved not in seen:
                     seen.add(resolved)
                     dirs.append(exe.parent)
+        for exe in users_dir.glob("*/AppData/Local/*/Uprising/Client*/SwgClient_r.exe"):
+            resolved = exe.parent.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                dirs.append(exe.parent)
 
-    primary = find_uprising_client_exe(cfg)
-    if primary:
-        resolved = primary.parent.resolve()
-        if resolved not in seen:
-            seen.add(resolved)
-            dirs.append(primary.parent)
+    for variant in ("32", "64"):
+        client_exe = find_uprising_client_exe(cfg, variant=variant)
+        if client_exe:
+            resolved = client_exe.parent.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                dirs.append(client_exe.parent)
     return dirs
 
 
-def install_uprising_launcher(cfg: RunnerConfig) -> None:
-    print("\nUprising Launcher executable was not found in this prefix.")
-    require_tty_for_prompt("Uprising Launcher Setup (.exe) path")
+def install_uprising_launcher(cfg: RunnerConfig, variant: str | None = None) -> str:
+    norm_var = normalize_launcher_variant(variant)
+    if norm_var == "64":
+        print("\n==> Installing 64-bit Preview Uprising Launcher...")
+        prompt_ctx = "64-bit Preview Uprising Launcher Setup (.exe)"
+    elif norm_var == "32":
+        print("\n==> Installing 32-bit Classic Uprising Launcher...")
+        prompt_ctx = "32-bit Classic Uprising Launcher Setup (.exe)"
+    else:
+        print("\nUprising Launcher executable was not found in this prefix.")
+        prompt_ctx = "Uprising Launcher Setup (.exe)"
+
+    require_tty_for_prompt(prompt_ctx)
     while True:
-        entered = input("Enter path to downloaded Uprising Launcher Setup (.exe): ").strip().strip("'\"")
+        entered = input(f"Enter path to downloaded {prompt_ctx}: ").strip().strip("'\"")
         setup_exe = Path(entered).expanduser()
         if setup_exe.is_file():
             break
@@ -988,9 +1193,9 @@ def install_uprising_launcher(cfg: RunnerConfig) -> None:
 
     sevenzip = ensure_7zip(cfg.is_steamos)
     is_preview_hint = "64" in setup_exe.name.lower() or "preview" in setup_exe.name.lower()
-    default_dir_name = "64 Bit Uprising Client" if is_preview_hint else "Uprising Launcher"
+    default_dir_name = "64 Bit Uprising Client" if (norm_var == "64" or is_preview_hint) else "Uprising Launcher"
 
-    extracted_ok = False
+    installed_exe_path: Path | None = None
     with tempfile.TemporaryDirectory() as tmp:
         stage_dir = Path(tmp)
         try:
@@ -1014,16 +1219,47 @@ def install_uprising_launcher(cfg: RunnerConfig) -> None:
                         stderr=subprocess.DEVNULL,
                         check=True,
                     )
-                    has_preview_exe = (app_stage / "64 Bit Uprising Client.exe").is_file()
-                    dir_name = "64 Bit Uprising Client" if has_preview_exe else "Uprising Launcher"
+                    found_exe: Path | None = None
+                    for candidate in app_stage.iterdir():
+                        cand_low = candidate.name.lower()
+                        if (
+                            candidate.is_file()
+                            and cand_low in VALID_LAUNCHER_NAMES
+                            and "setup" not in cand_low
+                            and "uninstall" not in cand_low
+                        ):
+                            found_exe = candidate
+                            break
+                    if found_exe:
+                        detected_var = classify_launcher_variant(found_exe)
+                    elif norm_var in ("32", "64"):
+                        detected_var = norm_var
+                    else:
+                        detected_var = "64" if is_preview_hint else "32"
+                    dir_name = "64 Bit Uprising Client" if detected_var == "64" else "Uprising Launcher"
                     target_dir = cfg.drive_c / "Program Files" / dir_name
                     target_dir.mkdir(parents=True, exist_ok=True)
                     shutil.copytree(app_stage, target_dir, dirs_exist_ok=True)
-                    extracted_ok = True
+                    if found_exe:
+                        installed_exe_path = target_dir / found_exe.name
+                    else:
+                        for candidate in target_dir.iterdir():
+                            cand_low = candidate.name.lower()
+                            if (
+                                candidate.is_file()
+                                and cand_low in VALID_LAUNCHER_NAMES
+                                and "setup" not in cand_low
+                                and "uninstall" not in cand_low
+                            ):
+                                installed_exe_path = candidate
+                                break
+                    if installed_exe_path and installed_exe_path.is_file():
+                        os.utime(installed_exe_path, None)
                     print(f"==> Extracted Uprising Launcher directly to {target_dir}")
                     break
-                if low in VALID_LAUNCHER_NAMES and "setup" not in low:
-                    dir_name = "64 Bit Uprising Client" if "64 bit" in low or "preview" in low else default_dir_name
+                if low in VALID_LAUNCHER_NAMES and "setup" not in low and "uninstall" not in low:
+                    detected_var = classify_launcher_variant(item)
+                    dir_name = "64 Bit Uprising Client" if detected_var == "64" else default_dir_name
                     target_dir = cfg.drive_c / "Program Files" / dir_name
                     target_dir.mkdir(parents=True, exist_ok=True)
                     shutil.copytree(
@@ -1032,17 +1268,124 @@ def install_uprising_launcher(cfg: RunnerConfig) -> None:
                         dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("$PLUGINSDIR", "$R0", "*.nsi"),
                     )
-                    extracted_ok = True
+                    installed_exe_path = target_dir / item.name
+                    if installed_exe_path.is_file():
+                        os.utime(installed_exe_path, None)
                     print(f"==> Extracted Uprising Launcher directly to {target_dir}")
                     break
         except Exception:
-            extracted_ok = False
+            installed_exe_path = None
 
-    if extracted_ok:
-        return
+    if installed_exe_path and installed_exe_path.is_file():
+        return str(installed_exe_path)
 
     print(f"==> Running Uprising Launcher Setup via {cfg.runner_type} (keep the default C:\\ install path)...")
     run_in_prefix(cfg, [str(setup_exe)], quiet=False)
+    target_var = norm_var if norm_var in ("32", "64") else ("64" if is_preview_hint else "32")
+    return find_uprising_launcher_by_variant(cfg, target_var) or find_uprising_launcher(cfg)
+
+
+def prompt_launcher_install_choice(existing_32: str, existing_64: str) -> str:
+    """Prompts user to install 64-bit Preview, 32-bit Classic, both, or keep existing launchers."""
+    require_tty_for_prompt("Uprising Launcher selection")
+    if existing_32 or existing_64:
+        print("\nDetected existing launcher(s) in this prefix:")
+        if existing_64:
+            print(f"  - 64-bit Preview: {existing_64}")
+        if existing_32:
+            print(f"  - 32-bit Classic: {existing_32}")
+        while True:
+            raw = (
+                input("Install or update launcher? [keep / 64 / 32 / both] (default: keep): ")
+                .strip()
+                .lower()
+            )
+            if raw in ("", "k", "keep"):
+                return "keep"
+            norm = normalize_launcher_variant(raw)
+            if norm in ("64", "32", "both"):
+                return norm
+            print("  Please enter 'keep', '64', '32', or 'both'.")
+
+    print("\nSelect Uprising Launcher to install:")
+    print("  [1] 64-bit Preview (SwgClient_r.exe)")
+    print("  [2] 32-bit Classic (SWGEmu.exe)")
+    print("  [3] Both side-by-side (shared C:/SWG retail files, separate client installs)")
+    while True:
+        raw = input("Choice [1 / 2 / 3] (default: 1): ").strip().lower()
+        if raw in ("", "1", "64", "64-bit", "64bit", "preview"):
+            return "64"
+        if raw in ("2", "32", "32-bit", "32bit", "classic"):
+            return "32"
+        if raw in ("3", "both"):
+            return "both"
+        print("  Please enter 1 (64-bit), 2 (32-bit), or 3 (both).")
+
+
+def install_launchers_for_choice(
+    cfg: RunnerConfig,
+    choice: str,
+    prompt_default_when_both: bool = True,
+) -> str:
+    """Installs selected launcher variant(s), refreshes discovered paths, and sets default_launcher."""
+    norm_choice = normalize_launcher_variant(choice)
+    installed_variants: list[str] = []
+
+    if norm_choice == "both":
+        exe_32 = install_uprising_launcher(cfg, variant="32")
+        if exe_32:
+            var_32 = classify_launcher_variant(exe_32)
+            if var_32 == "32":
+                cfg.launcher_32_exe = exe_32
+            else:
+                cfg.launcher_64_exe = exe_32
+            installed_variants.append(var_32)
+        exe_64 = install_uprising_launcher(cfg, variant="64")
+        if exe_64:
+            var_64 = classify_launcher_variant(exe_64)
+            if var_64 == "64":
+                cfg.launcher_64_exe = exe_64
+            else:
+                cfg.launcher_32_exe = exe_64
+            installed_variants.append(var_64)
+    elif norm_choice in ("32", "64"):
+        exe_path = install_uprising_launcher(cfg, variant=norm_choice)
+        if exe_path:
+            actual_var = classify_launcher_variant(exe_path)
+            if actual_var == "64":
+                cfg.launcher_64_exe = exe_path
+            else:
+                cfg.launcher_32_exe = exe_path
+            installed_variants.append(actual_var)
+
+    sync_discovered_launchers(cfg)
+
+    if cfg.launcher_32_exe and cfg.launcher_64_exe:
+        if prompt_default_when_both and sys.stdin.isatty():
+            cur_def = cfg.default_launcher if cfg.default_launcher in ("32", "64") else "64"
+            while True:
+                raw = (
+                    input(f"Default launcher when running without --launcher [64 / 32] (default: {cur_def}): ")
+                    .strip()
+                    .lower()
+                )
+                if raw == "":
+                    cfg.default_launcher = cur_def
+                    break
+                norm_def = normalize_launcher_variant(raw)
+                if norm_def in ("32", "64"):
+                    cfg.default_launcher = norm_def
+                    break
+                print("  Please enter '64' or '32'.")
+        elif len(installed_variants) == 1:
+            cfg.default_launcher = installed_variants[0]
+        elif cfg.default_launcher not in ("32", "64"):
+            cfg.default_launcher = "64"
+    elif len(installed_variants) == 1:
+        cfg.default_launcher = installed_variants[0]
+
+    sync_discovered_launchers(cfg)
+    return cfg.default_launcher or (installed_variants[-1] if installed_variants else "")
 
 
 def upsert_swg_cfg(cfg_path: Path, updates: dict[str, dict[str, object]]) -> None:
@@ -1285,15 +1628,23 @@ def resolve_desktop_dir() -> Path | None:
     return fallback if fallback.is_dir() else None
 
 
-def create_desktop_shortcuts(cfg: RunnerConfig, client_dir: Path, script_path: Path) -> None:
-    """Creates application menu and Desktop `.desktop` launchers with the Uprising Launcher icon."""
-    launcher_str = cfg.launcher_exe or find_uprising_launcher(cfg)
-    launcher_path = Path(launcher_str) if launcher_str else None
+def _remove_generated_desktop_file(path: Path) -> None:
+    """Removes a previously generated `.desktop` shortcut only if it invokes `uprising.py`."""
+    if not path.is_file():
+        return
+    try:
+        content = path.read_text(encoding="utf-8", errors="ignore")
+        if "uprising.py" in content:
+            path.unlink()
+    except OSError:
+        pass
 
-    user_icon_base = Path.home() / ".local/share/icons/swg-uprising"
+
+def _resolve_shortcut_icon(launcher_path: Path | None, client_dir: Path, icon_stem: str) -> Path | None:
+    user_icon_base = Path.home() / f".local/share/icons/{icon_stem}"
     icon_path: Path | None = None
 
-    if launcher_path:
+    if launcher_path and launcher_path.is_file():
         icon_path = extract_launcher_icon(launcher_path, user_icon_base)
         if icon_path and icon_path.is_file():
             shutil.copy2(icon_path, client_dir / icon_path.name)
@@ -1301,25 +1652,32 @@ def create_desktop_shortcuts(cfg: RunnerConfig, client_dir: Path, script_path: P
     if not icon_path:
         for ext in (".png", ".ico"):
             existing_user = user_icon_base.with_suffix(ext)
-            existing_local = client_dir / f"swg-uprising{ext}"
+            existing_local = client_dir / f"{icon_stem}{ext}"
             if existing_user.is_file():
                 icon_path = existing_user
                 break
             if existing_local.is_file():
                 icon_path = existing_local
                 break
+    return icon_path
 
-    target_script = script_path.resolve()
-    work_dir = client_dir.resolve()
-    python_bin = shutil.which("python3") or sys.executable or "/usr/bin/python3"
-    wm_class = launcher_path.name if launcher_path and launcher_path.name else "Uprising Launcher.exe"
 
+def _write_desktop_shortcut(
+    filename: str,
+    name: str,
+    exec_cmd: str,
+    work_dir: Path,
+    wm_class: str,
+    icon_path: Path | None,
+    apps_dir: Path,
+    desktop_dir: Path | None,
+) -> None:
     lines = [
         "[Desktop Entry]",
         "Type=Application",
-        "Name=SWG Uprising",
+        f"Name={name}",
         "Comment=Star Wars Galaxies Uprising",
-        f'Exec="{python_bin}" "{target_script}"',
+        f"Exec={exec_cmd}",
         f"Path={work_dir}",
         "Terminal=false",
         "Categories=Game;",
@@ -1329,15 +1687,9 @@ def create_desktop_shortcuts(cfg: RunnerConfig, client_dir: Path, script_path: P
         lines.insert(6, f"Icon={icon_path}")
 
     desktop_content = "\n".join(lines) + "\n"
-    destinations: list[Path] = []
-
-    apps_dir = Path.home() / ".local/share/applications"
-    apps_dir.mkdir(parents=True, exist_ok=True)
-    destinations.append(apps_dir / "swg-uprising.desktop")
-
-    desktop_dir = resolve_desktop_dir()
+    destinations = [apps_dir / filename]
     if desktop_dir:
-        destinations.append(desktop_dir / "swg-uprising.desktop")
+        destinations.append(desktop_dir / filename)
 
     gio_bin = shutil.which("gio")
     for dest in destinations:
@@ -1355,6 +1707,77 @@ def create_desktop_shortcuts(cfg: RunnerConfig, client_dir: Path, script_path: P
     if icon_path:
         print(f"==> Installed launcher icon: {icon_path}")
 
+
+def create_desktop_shortcuts(cfg: RunnerConfig, client_dir: Path, script_path: Path) -> None:
+    """Creates application menu and Desktop `.desktop` launchers with extracted launcher icons."""
+    sync_discovered_launchers(cfg)
+
+    target_script = script_path.resolve()
+    work_dir = client_dir.resolve()
+    python_bin = shutil.which("python3") or sys.executable or "/usr/bin/python3"
+
+    apps_dir = Path.home() / ".local/share/applications"
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    desktop_dir = resolve_desktop_dir()
+    base_dirs = [apps_dir] + ([desktop_dir] if desktop_dir else [])
+
+    launcher_64 = Path(cfg.launcher_64_exe) if cfg.launcher_64_exe and Path(cfg.launcher_64_exe).is_file() else None
+    launcher_32 = Path(cfg.launcher_32_exe) if cfg.launcher_32_exe and Path(cfg.launcher_32_exe).is_file() else None
+
+    if launcher_64 and launcher_32:
+        entries = [
+            (
+                "swg-uprising-64.desktop",
+                "SWG Uprising (64-bit)",
+                f'"{python_bin}" "{target_script}" --launcher 64',
+                launcher_64,
+                "swg-uprising-64",
+            ),
+            (
+                "swg-uprising-32.desktop",
+                "SWG Uprising (32-bit Classic)",
+                f'"{python_bin}" "{target_script}" --launcher 32',
+                launcher_32,
+                "swg-uprising-32",
+            ),
+        ]
+        for filename, label, exec_cmd, l_path, icon_stem in entries:
+            icon_path = _resolve_shortcut_icon(l_path, client_dir, icon_stem)
+            _write_desktop_shortcut(
+                filename=filename,
+                name=label,
+                exec_cmd=exec_cmd,
+                work_dir=work_dir,
+                wm_class=l_path.name,
+                icon_path=icon_path,
+                apps_dir=apps_dir,
+                desktop_dir=desktop_dir,
+            )
+        for base_dir in base_dirs:
+            _remove_generated_desktop_file(base_dir / "swg-uprising.desktop")
+    else:
+        launcher_path = launcher_64 or launcher_32
+        if not launcher_path:
+            launcher_str = cfg.launcher_exe or find_uprising_launcher(cfg)
+            launcher_path = Path(launcher_str) if launcher_str else None
+        is_64 = bool(launcher_path and classify_launcher_variant(launcher_path) == "64")
+        label = "SWG Uprising (64-bit)" if is_64 else "SWG Uprising"
+        wm_class = launcher_path.name if launcher_path and launcher_path.name else "Uprising Launcher.exe"
+        icon_path = _resolve_shortcut_icon(launcher_path, client_dir, "swg-uprising")
+        _write_desktop_shortcut(
+            filename="swg-uprising.desktop",
+            name=label,
+            exec_cmd=f'"{python_bin}" "{target_script}"',
+            work_dir=work_dir,
+            wm_class=wm_class,
+            icon_path=icon_path,
+            apps_dir=apps_dir,
+            desktop_dir=desktop_dir,
+        )
+        for base_dir in base_dirs:
+            _remove_generated_desktop_file(base_dir / "swg-uprising-32.desktop")
+            _remove_generated_desktop_file(base_dir / "swg-uprising-64.desktop")
+
     update_db = shutil.which("update-desktop-database")
     if update_db:
         subprocess.run([update_db, str(apps_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
@@ -1370,6 +1793,8 @@ def run_initial_setup(
     prefix_override: str | None = None,
     force_isos: bool = False,
     runner_override: str | None = None,
+    launcher_choice: str | None = None,
+    force_launcher: bool = False,
 ) -> tuple[Path, RunnerConfig]:
     steamos = is_steamos()
     require_tty_for_prompt("initial SWG Uprising setup")
@@ -1420,16 +1845,35 @@ def run_initial_setup(
     sync_client_configs(client_dir)
 
     if force_isos or not (client_dir / "bottom.tre").exists():
-        choice = input("\nExtract base retail .tre files from ISOs now? [Y/n]: ").strip() or "Y"
-        if choice.lower().startswith("y"):
+        iso_choice = input("\nExtract base retail .tre files from ISOs now? [Y/n]: ").strip() or "Y"
+        if iso_choice.lower().startswith("y"):
             extract_retail_isos(client_dir, script_source_dir, steamos)
 
-    launcher_exe = find_uprising_launcher(cfg)
-    if not launcher_exe:
-        install_uprising_launcher(cfg)
-        launcher_exe = find_uprising_launcher(cfg)
+    sync_discovered_launchers(cfg)
+    norm_choice = normalize_launcher_variant(launcher_choice)
+    if norm_choice in ("32", "64", "both"):
+        chosen_install = norm_choice
+    elif force_launcher:
+        chosen_install = prompt_launcher_install_choice("", "")
+    else:
+        chosen_install = prompt_launcher_install_choice(cfg.launcher_32_exe, cfg.launcher_64_exe)
 
-    cfg.launcher_exe = launcher_exe
+    if chosen_install != "keep":
+        install_launchers_for_choice(cfg, chosen_install)
+    else:
+        if cfg.launcher_32_exe and cfg.launcher_64_exe and not cfg.default_launcher and sys.stdin.isatty():
+            while True:
+                raw = input("Default launcher when running without --launcher [64 / 32] (default: 64): ").strip().lower()
+                if raw == "":
+                    cfg.default_launcher = "64"
+                    break
+                norm_def = normalize_launcher_variant(raw)
+                if norm_def in ("32", "64"):
+                    cfg.default_launcher = norm_def
+                    break
+                print("  Please enter '64' or '32'.")
+        sync_discovered_launchers(cfg)
+
     cfg.save(client_dir / "runner_config.json")
 
     curr_script = Path(__file__).resolve()
@@ -1458,33 +1902,63 @@ def launch_official_launcher(
     client_dir: Path,
     cfg_file: Path | None = None,
     persisted_runner_type: str | None = None,
+    launcher_variant: str | None = None,
+    persisted_default_launcher: str | None = None,
 ) -> None:
     prepare_runtime_state(cfg, client_dir)
     runner_type = cfg.runner_type.lower()
-    launcher_exe = find_uprising_launcher(cfg)
 
+    norm_var = normalize_launcher_variant(launcher_variant)
+    variant_arg = norm_var if norm_var in ("32", "64") else None
+
+    prev_32 = cfg.launcher_32_exe
+    prev_64 = cfg.launcher_64_exe
+    prev_exe = cfg.launcher_exe
+    prev_default = cfg.default_launcher
+    prev_proton = cfg.proton_path
+    had_both = bool(prev_32 and prev_64)
+
+    launcher_exe = find_uprising_launcher(cfg, variant=variant_arg)
     if not launcher_exe or not Path(launcher_exe).is_file():
-        install_uprising_launcher(cfg)
-        launcher_exe = find_uprising_launcher(cfg)
-        if not launcher_exe:
+        installed_exe = install_uprising_launcher(cfg, variant=variant_arg)
+        launcher_exe = installed_exe or find_uprising_launcher(cfg, variant=variant_arg)
+        if not launcher_exe or not Path(launcher_exe).is_file():
             sys.exit("Error: Uprising Launcher executable still not found after installation.")
 
-    cfg_updated = False
-    if cfg.launcher_exe != launcher_exe:
+    sync_discovered_launchers(cfg)
+    if variant_arg:
+        saved_default = normalize_launcher_variant(persisted_default_launcher)
+        if saved_default in ("32", "64"):
+            cfg.default_launcher = saved_default
+            sync_discovered_launchers(cfg)
+    elif not cfg.launcher_exe:
         cfg.launcher_exe = launcher_exe
-        cfg_updated = True
+
     if runner_type == "umu" and not cfg.proton_path:
         detected = detect_default_proton_path()
         if detected:
             cfg.proton_path = detected
-            cfg_updated = True
-    if cfg_updated:
+
+    cfg_changed = (
+        cfg.launcher_32_exe != prev_32
+        or cfg.launcher_64_exe != prev_64
+        or cfg.launcher_exe != prev_exe
+        or cfg.default_launcher != prev_default
+        or cfg.proton_path != prev_proton
+    )
+    if cfg_changed:
         target_cfg = cfg_file or (client_dir / "runner_config.json")
         if target_cfg.exists():
             to_save = RunnerConfig(**asdict(cfg))
             if persisted_runner_type:
                 to_save.runner_type = persisted_runner_type
             to_save.save(target_cfg)
+
+    if not had_both and cfg.launcher_32_exe and cfg.launcher_64_exe:
+        shortcut_script = client_dir / Path(__file__).name
+        if not shortcut_script.is_file():
+            shortcut_script = Path(__file__).resolve()
+        create_desktop_shortcuts(cfg, client_dir, shortcut_script)
 
     extra_env = {
         "PROTON_USE_XALIA": "0",
@@ -1546,11 +2020,18 @@ def launch_game_instances(
     client_dir: Path,
     instances: int = 1,
     stagger_seconds: float = 2.0,
+    launcher_variant: str | None = None,
 ) -> None:
     """Launches one or more borderless SWG client instances (`SWGEmu.exe` / `SwgClient_r.exe`) directly."""
     prepare_runtime_state(cfg, client_dir)
-    game_exe = find_uprising_client_exe(cfg, fallback_dir=client_dir)
+    norm_var = normalize_launcher_variant(launcher_variant)
+    variant_arg = norm_var if norm_var in ("32", "64") else None
+    game_exe = find_uprising_client_exe(cfg, fallback_dir=client_dir, variant=variant_arg)
     if not game_exe or not game_exe.is_file():
+        if variant_arg == "64":
+            sys.exit("Error: 64-bit client (SwgClient_r.exe) not found. Run the 64-bit Preview launcher first and install the client.")
+        if variant_arg == "32":
+            sys.exit("Error: 32-bit client (SWGEmu.exe) not found. Run the 32-bit Classic launcher first and install the client.")
         sys.exit("Error: SWGEmu.exe / SwgClient_r.exe not found. Run the launcher first and click INSTALL CLIENT.")
 
     game_dir = game_exe.parent
@@ -1619,6 +2100,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--setup", action="store_true", help="Run prefix/ISO/launcher setup wizard")
     parser.add_argument("--prefix", help="Override Wine prefix path during setup")
+    parser.add_argument(
+        "--launcher",
+        choices=["32", "64", "both"],
+        help="Select launcher variant: 32 (Classic), 64 (64-bit Preview), or both (setup/reinstall)",
+    )
     parser.add_argument("--play", action="store_true", help="Bypass the launcher and launch SWG client directly")
     parser.add_argument("--instances", type=int, default=1, help="Number of SWG client instances to launch with --play (default: 1)")
     parser.add_argument("--delay", type=float, default=2.0, help="Seconds between launching multiple instances (default: 2.0)")
@@ -1635,25 +2121,38 @@ def main() -> None:
     args = parse_args()
     script_dir = Path(__file__).resolve().parent
     cfg_file = script_dir / "runner_config.json"
+    ran_setup = bool(args.setup or not cfg_file.exists())
 
-    if args.setup or not cfg_file.exists():
+    if args.launcher == "both" and not (ran_setup or args.reinstall_launcher):
+        sys.exit(
+            "Error: '--launcher both' can only be used with '--setup' or '--reinstall-launcher'. "
+            "Specify '--launcher 32' or '--launcher 64' when launching."
+        )
+
+    launch_variant: str | None = args.launcher if args.launcher in ("32", "64") else None
+
+    if ran_setup:
         client_dir, cfg = run_initial_setup(
             script_dir,
             prefix_override=args.prefix,
             force_isos=args.extract_isos,
             runner_override=args.runner,
+            launcher_choice=args.launcher,
+            force_launcher=args.reinstall_launcher,
         )
         cfg_file = client_dir / "runner_config.json"
         installed_script = client_dir / Path(__file__).name
         if not installed_script.is_file():
             installed_script = Path(__file__).resolve()
         persisted_runner_type = cfg.runner_type
+        persisted_default_launcher = cfg.default_launcher
         if args.create_shortcut:
             return
     else:
         client_dir = script_dir
         cfg = RunnerConfig.load(cfg_file)
         persisted_runner_type = cfg.runner_type
+        persisted_default_launcher = cfg.default_launcher
         installed_script = client_dir / Path(__file__).name
         if not installed_script.is_file():
             installed_script = Path(__file__).resolve()
@@ -1667,21 +2166,36 @@ def main() -> None:
     if args.fix_registry:
         init_prefix_overrides(effective_cfg)
 
-    if args.reinstall_launcher:
-        install_uprising_launcher(effective_cfg)
-        new_launcher = find_uprising_launcher(effective_cfg)
-        cfg.launcher_exe = new_launcher
-        effective_cfg.launcher_exe = new_launcher
+    if args.reinstall_launcher and not ran_setup:
+        sync_discovered_launchers(effective_cfg)
+        reinstall_choice = (
+            args.launcher
+            if args.launcher in ("32", "64", "both")
+            else prompt_launcher_install_choice("", "")
+        )
+        chosen_default = install_launchers_for_choice(effective_cfg, reinstall_choice)
+        cfg.launcher_32_exe = effective_cfg.launcher_32_exe
+        cfg.launcher_64_exe = effective_cfg.launcher_64_exe
+        cfg.default_launcher = effective_cfg.default_launcher
+        cfg.launcher_exe = effective_cfg.launcher_exe
+        persisted_default_launcher = cfg.default_launcher
         if cfg_file.exists():
             cfg.save(cfg_file)
         create_desktop_shortcuts(effective_cfg, client_dir, installed_script)
+        launch_variant = chosen_default or None if reinstall_choice == "both" else reinstall_choice
 
     if args.create_shortcut:
         create_desktop_shortcuts(effective_cfg, client_dir, installed_script)
         return
 
     if args.play or args.instances > 1:
-        launch_game_instances(effective_cfg, client_dir, instances=args.instances, stagger_seconds=args.delay)
+        launch_game_instances(
+            effective_cfg,
+            client_dir,
+            instances=args.instances,
+            stagger_seconds=args.delay,
+            launcher_variant=launch_variant,
+        )
         return
 
     launch_official_launcher(
@@ -1689,6 +2203,8 @@ def main() -> None:
         client_dir,
         cfg_file=cfg_file,
         persisted_runner_type=persisted_runner_type,
+        launcher_variant=launch_variant,
+        persisted_default_launcher=persisted_default_launcher,
     )
 
 

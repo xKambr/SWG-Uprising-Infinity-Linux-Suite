@@ -1,6 +1,6 @@
 # Star Wars Galaxies (SWG) Linux & Handheld Launchers
 
-Unified, all-in-one Python installer and official launcher wrappers for **SWG Uprising** (`v2.2.0`) and **SWG Infinity** (`v2.3.0`). Both scripts automatically detect **SteamOS (Steam Deck)** and **CachyOS / Arch Linux** environments to provision dependencies, configure Wine/Proton prefix overrides, and launch the official community launchers via `umu-run` (Proton), Wine, or Lutris.
+Unified, all-in-one Python installer and official launcher wrappers for **SWG Uprising** (`v2.3.0`) and **SWG Infinity** (`v2.3.0`). Both scripts automatically detect **SteamOS (Steam Deck)** and **CachyOS / Arch Linux** environments to provision dependencies, configure Wine/Proton prefix overrides, and launch the official community launchers via `umu-run` (Proton), Wine, or Lutris.
 
 ---
 
@@ -8,7 +8,7 @@ Unified, all-in-one Python installer and official launcher wrappers for **SWG Up
 
 | Script Name | Target Platforms | Community / Server | Key Features & Implementation |
 | :--- | :--- | :--- | :--- |
-| `uprising.py`<br>*(Current: `v2.2.0`)* | SteamOS (Steam Deck)<br>& CachyOS / Arch Linux | SWG Uprising | • Automatic OS detection: installs native packages (`7zip`, etc.) via `pacman` on Arch/CachyOS or deploys portable Wine 9.0, `7zz`, `unshield`, and `openssl-1.1` to `~/.local` on immutable SteamOS; auto-detects `proton-cachyos-slr`, `proton-cachyos`, and `GE-Proton`<br>• 3-disc retail ISO extraction & `.tre` deployment<br>• Electron 43 launcher support (classic `Uprising Launcher.exe` and 64-bit preview `64 Bit Uprising Client.exe`) with Chromium/X11 hardening flags<br>• Preserves the launcher's bundled DXVK v3.x (`x32`/`x64`), scopes `dinput8` override strictly to `SWGEmu.exe` (protecting 64-bit `SwgClient_r.exe`), synchronizes `user.cfg` + `options.cfg`, and uses clean `umu` multi-box launch delays |
+| `uprising.py`<br>*(Current: `v2.3.0`)* | SteamOS (Steam Deck)<br>& CachyOS / Arch Linux | SWG Uprising | • Automatic OS detection: installs native packages (`7zip`, etc.) via `pacman` on Arch/CachyOS or deploys portable Wine 9.0, `7zz`, `unshield`, and `openssl-1.1` to `~/.local` on immutable SteamOS; auto-detects `proton-cachyos-slr`, `proton-cachyos`, and `GE-Proton`<br>• 3-disc retail ISO extraction & `.tre` deployment<br>• Side-by-side Electron 43 launcher support for 32-bit Classic (`Uprising Launcher.exe`), 64-bit Preview (`64 Bit Uprising Client.exe`), or both in one prefix with dedicated `.desktop` shortcuts and Chromium/X11 hardening flags<br>• Preserves the launcher's bundled DXVK v3.x (`x32`/`x64`), scopes `dinput8` override to `SWGEmu.exe` and `d3dcompiler_47` / `vcruntime140` overrides to 64-bit `SwgClient_r.exe`, discovers & bridges `AppData/Local/Uprising-NGE-Preview/Uprising/Client-NGE-x64`, synchronizes `user.cfg` + `options.cfg`, and uses clean `umu` multi-box launch delays |
 | `infinity.py`<br>*(Current: `v2.3.0`)* | SteamOS (Steam Deck)<br>& CachyOS / Arch Linux | SWG Infinity | • Automatic OS detection (`pacman` on Arch/CachyOS; immutable-safe `~/.local` user-space provisioning on SteamOS) and `proton-cachyos-slr` / `proton-cachyos` / `GE-Proton` detection<br>• WebView2 Fixed Runtime (`131.0.2903.112`) provisioning with `HKLM` WebView2 policies & `EdgeUpdate` client registration for Tauri (`infinity-launcher.exe`)<br>• VC++ 2015–2022 (`x86`/`x64`) provisioning for Sentinel anti-cheat (`sentinel-injector.exe` / `sentinel_anticheat.dll`)<br>• Preserves launcher-managed DXVK 2.5.3 (cleans legacy `dxgi.dll` and invalid `dxvk.conf` entries), prefix-scoped `SWGEmu.exe` multi-box watchdog, Plasma 6 `kscreen-doctor -j` resolution detection, optional retail ISO extraction, and canonical `infinity.py` wrapper syncing |
 
 ---
@@ -39,10 +39,11 @@ Unified, all-in-one Python installer and official launcher wrappers for **SWG Up
 | Flag | Description |
 | :--- | :--- |
 | `--prefix PATH` | Specify or override the Wine/Proton prefix path |
+| `--launcher {32,64,both}` | Select 32-bit Classic, 64-bit Preview, or both (during `--setup` / `--reinstall-launcher`) |
 | `--play` | Bypass the Electron launcher and start the SWG client directly |
 | `--instances N` | Launch `N` client instances sequentially when using `--play` |
 | `--delay SECS` | Delay in seconds between multi-instance client launches |
-| `--fix-registry` | Re-apply Wine/Proton registry tweaks (X11 graphics driver, scoped `dinput8`) |
+| `--fix-registry` | Re-apply Wine/Proton registry tweaks (X11 graphics driver, scoped DLL overrides) |
 
 #### `infinity.py` Flags
 
