@@ -1,6 +1,6 @@
 # Star Wars Galaxies (SWG) Linux & Handheld Launchers
 
-Unified, self-contained Python 3 installer and official launcher wrappers for **SWG Uprising (`v2.4.0`)** and **SWG Infinity (`v2.2.0`)**. Both scripts automatically detect **SteamOS (Steam Deck)** and **CachyOS / Arch Linux** (with user-local portable fallbacks on other `x86_64` Linux distributions) to provision dependencies, extract retail `.tre` archives from the 3-disc ISOs, configure Wine/DXVK overrides, and launch the official community launchers via Wine, `umu-run` (Proton), or Lutris.
+Unified, self-contained Python 3 installer and official launcher wrappers for **SWG Uprising (`v2.4.1`)** and **SWG Infinity (`v2.2.0`)**. Both scripts automatically detect **SteamOS (Steam Deck)** and **CachyOS / Arch Linux** (with user-local portable fallbacks on other `x86_64` Linux distributions) to provision dependencies, extract retail `.tre` archives from the 3-disc ISOs, configure Wine/DXVK overrides, and launch the official community launchers via Wine, `umu-run` (Proton), or Lutris.
 
 ---
 
@@ -8,7 +8,7 @@ Unified, self-contained Python 3 installer and official launcher wrappers for **
 
 | Script Name | Target Platforms | Community / Server | Key Features & Implementation |
 | :--- | :--- | :--- | :--- |
-| `uprising.py`<br>*(Current: `v2.4.0`)* | SteamOS (Steam Deck),<br>CachyOS / Arch Linux,<br>& `x86_64` Desktop Linux | SWG Uprising | • **Dual Launcher Support:** Install **64-bit Preview (`SwgClient_r.exe`)**, **32-bit Classic (`SWGEmu.exe`)**, or **both side-by-side** in one prefix (`--launcher {32,64,both}`) with dedicated `.desktop` shortcuts and pure-Python PE icon extraction<br>• **Renderer & Config Sync:** Preserves Uprising's bundled DXVK v3.x renderer, scopes per-exe DLL overrides (`dinput8`, `d3dcompiler_47`, `vcruntime140`), and enforces borderless windowed + multi-instance settings in `user.cfg` and `options.cfg`<br>• **KDE Plasma / KWin & Electron 43 Fixes:** Redirects non-TTY GUI stdio to `launcher.log` (preventing Electron Unix-socket crashes), enforces Wine X11 (`Graphics=x11`, `PROTON_ENABLE_WAYLAND=0`), and automatically provisions an idempotent `~/.config/kwinrulesrc` rule so HTML `<select>` dropdown menus render in front and accept mouse clicks<br>• **Steam Deck & Newcomer Hardening:** Auto-relaunches inside Konsole/terminal when double-clicked from a file manager, scans `~/Downloads` automatically for ISOs and launcher installers (with `kdialog`/`zenity` GUI file-picker fallback), checks POSIX symlink support (blocking exFAT/FAT32), free disk space, 64-bit/32-bit Vulkan, and all `24/24` retail `.tre` files, discovers Steam `libraryfolders.vdf` Proton installs, remembers existing installs (`~/.config/swg-uprising/install.json`), and includes `--doctor` diagnostics |
+| `uprising.py`<br>*(Current: `v2.4.1`)* | SteamOS (Steam Deck),<br>CachyOS / Arch Linux,<br>& `x86_64` Desktop Linux | SWG Uprising | • **Dual Launcher Support:** Install **64-bit Preview (`SwgClient_r.exe`)**, **32-bit Classic (`SWGEmu.exe`)**, or **both side-by-side** in one prefix (`--launcher {32,64,both}`) with dedicated `.desktop` shortcuts and pure-Python PE icon extraction<br>• **Renderer & Config Sync:** Preserves Uprising's bundled DXVK v3.x renderer, scopes per-exe DLL overrides (`dinput8`, `d3dcompiler_47`, `vcruntime140`), and enforces borderless windowed + multi-instance settings in `user.cfg` and `options.cfg`<br>• **KDE Plasma / KWin & Electron 43 Fixes:** Redirects non-TTY GUI stdio to `launcher.log` (preventing Electron Unix-socket crashes), enforces Wine X11 (`Graphics=x11`, `PROTON_ENABLE_WAYLAND=0`), and automatically provisions an idempotent `~/.config/kwinrulesrc` rule so HTML `<select>` dropdown menus render in front and accept mouse clicks<br>• **Launcher Self-Update Fix:** Verifies and applies downloaded 32-bit Classic launcher updates that Uprising's own installer can't complete under Wine<br>• **Steam Deck & Newcomer Hardening:** Auto-relaunches inside Konsole/terminal when double-clicked from a file manager, scans `~/Downloads` automatically for ISOs and launcher installers (with `kdialog`/`zenity` GUI file-picker fallback), checks POSIX symlink support (blocking exFAT/FAT32), free disk space, 64-bit/32-bit Vulkan, and all `24/24` retail `.tre` files, discovers Steam `libraryfolders.vdf` Proton installs, remembers existing installs (`~/.config/swg-uprising/install.json`), and includes `--doctor` diagnostics |
 | `infinity_2.x.x.py`<br>*(Current: `infinity_2.2.0.py`)* | SteamOS (Steam Deck)<br>& CachyOS / Arch Linux | SWG Infinity | • Automatic OS detection (`pacman` on Arch/CachyOS; immutable-safe `~/.local` user-space provisioning on SteamOS)<br>• 3-disc retail ISO extraction & `.tre` deployment<br>• Provisions DXVK 2.3 (`x32`), `dxvk.conf`, multi-instance `user.cfg`, and WebView2 Fixed Runtime (`131.0.2903.112`)<br>• Unpacks/installs & wraps the official Infinity Launcher with `wineserver` cleanup guarded against active multi-box `SwgClient` instances |
 
 ---
@@ -56,7 +56,15 @@ Running it from `~/Downloads` alongside your downloaded ISOs and launcher setup 
 1. **Launcher Dropdown Menus (XWayland / KDE Plasma):**
    - **SWG Uprising (`uprising.py` v2.4.0):** Resolved automatically on KDE Plasma / KWin (`~/.config/kwinrulesrc` keeps untitled Chromium `<select>` popups above the launcher without stealing focus; mouse clicks select normally, with only a minor few-pixel hover-highlight offset under Wine X11). If a custom desktop environment still stacks `<select>` popups behind the launcher, run `--fix-registry` on KDE or use keyboard arrow keys.
    - **SWG Infinity (`infinity_2.2.0.py`):** Launcher dropdown menus may still render behind the launcher window under XWayland and require keyboard arrow keys to change selections.
-2. **Discord Support Diagnostics (Uprising):** Run `python3 ~/Games/SWG-Uprising/drive_c/SWG/uprising.py --doctor` (or `./uprising.py --doctor`) to verify all `24/24` retail `.tre` files, 32-bit/64-bit Vulkan drivers, prefix health, and log paths.
+2. **Launcher Won't Update (32-bit Classic):**
+   - If **Restart Launcher** leaves you on the old version, update to `uprising.py` v2.4.1 or newer by closing the launcher and re-running the one-line install command above. Start the game through `uprising.py` or its shortcut, and don't run the update installer directly.
+3. **Discord Support Diagnostics (Uprising):** Run `python3 ~/Games/SWG-Uprising/drive_c/SWG/uprising.py --doctor` (or `./uprising.py --doctor`) to verify all `24/24` retail `.tre` files, 32-bit/64-bit Vulkan drivers, prefix health, and log paths.
+
+---
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for what broke and what was fixed in each version.
 
 ---
 

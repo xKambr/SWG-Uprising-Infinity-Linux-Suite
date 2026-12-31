@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 SWG Uprising - Installer & Official Launcher Wrapper (CachyOS / SteamOS)
-Version: 2.4.0
+Version: 2.4.1
 
 Self-contained setup wizard and launcher wrapper for Star Wars Galaxies Uprising
 on CachyOS, SteamOS, and desktop Linux. Extracts retail SWG ISOs, provisions Wine
@@ -16,6 +16,12 @@ and launches via Wine (default), umu-run (Proton), or Lutris.
 # ==============================================================================
 # CHANGELOG / VERSION HISTORY
 # ==============================================================================
+#
+# [2.4.1] - 2026-12-31
+#   Fixed:
+#     - "Restart Launcher" never applying updates: Uprising's NSIS updater relies
+#       on PowerShell, which is only a stub under Wine. The wrapper now verifies
+#       the downloaded installer and unpacks it over the classic launcher itself.
 #
 # [2.4.0] - 2026-12-16
 #   Added:
@@ -163,7 +169,9 @@ and launches via Wine (default), umu-run (Proton), or Lutris.
 from __future__ import annotations
 
 import argparse
+import base64
 from dataclasses import asdict, dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -182,7 +190,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-__version__ = "2.4.0"
+__version__ = "2.4.1"
 
 # Upstream tool & runtime URLs
 WINE_PORTABLE_URL = "https://github.com/Kron4ek/Wine-Builds/releases/download/9.0/wine-9.0-staging-amd64.tar.xz"
@@ -2466,6 +2474,83 @@ def upsert_swg_cfg(cfg_path: Path, updates: dict[str, dict[str, object]]) -> Non
     cfg_path.write_text("\n".join(out_lines).rstrip() + "\n", encoding="utf-8")
 
 
+def read_launcher_version(launcher_exe: Path) -> str:
+    """Reads the launcher version from `resources/app.asar` (package.json). Returns "" if unreadable."""
+    try:
+        with (launcher_exe.parent / "resources" / "app.asar").open("rb") as fh:
+            _, header_size, _, json_len = struct.unpack("<4I", fh.read(16))
+            entry = json.loads(fh.read(json_len))["files"]["package.json"]
+            fh.seek(8 + header_size + int(entry["offset"]))
+            return str(json.loads(fh.read(int(entry["size"])))["version"])
+    except (OSError, ValueError, KeyError, TypeError, struct.error):
+        return ""
+
+
+def find_pending_launcher_update(cfg: RunnerConfig, launcher_exe: Path) -> tuple[Path, str] | None:
+    """Returns (installer, version) for a verified, newer classic launcher update the updater downloaded."""
+    current = read_launcher_version(launcher_exe)
+    if not current:
+        return None
+    best: tuple[Path, str] | None = None
+    pattern = "users/*/AppData/Local/uprising-launcher-updater/pending/update-info.json"
+    for info_file in cfg.drive_c.glob(pattern):
+        try:
+            info = json.loads(info_file.read_text(encoding="utf-8"))
+            match = re.fullmatch(r"UprisingSetup-(\d+\.\d+\.\d+)\.exe", info["fileName"])
+            if not match:
+                continue
+            version = match.group(1)
+            newest = best[1] if best else current
+            if _parse_version_tuple(version) <= _parse_version_tuple(newest):
+                continue
+            installer = info_file.parent / info["fileName"]
+            digest = hashlib.sha512()
+            with installer.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    digest.update(chunk)
+            if base64.b64encode(digest.digest()).decode("ascii") != info["sha512"]:
+                print(f"Warning: Skipping launcher update {version}: checksum mismatch.")
+                continue
+            best = (installer, version)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return best
+
+
+def apply_pending_launcher_update(cfg: RunnerConfig, launcher_exe: str) -> bool:
+    """Unpacks a pending classic launcher update in place. Never runs the installer."""
+    target = Path(launcher_exe)
+    if classify_launcher_variant(target) != "32":
+        return False
+    pending = find_pending_launcher_update(cfg, target)
+    if not pending:
+        return False
+    installer, version = pending
+    print(f"==> Applying downloaded Uprising Launcher update {version}...")
+    try:
+        sevenzip = ensure_7zip(cfg.is_steamos or is_steamos())
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "check": False}
+            subprocess.run([sevenzip, "x", "-y", f"-o{stage}", str(installer)], **quiet)
+            payload = next((f for f in stage.rglob("*") if f.name.lower() in ("app-64.7z", "app-32.7z")), None)
+            if payload is None:
+                print("Warning: Could not unpack the update; keeping the current launcher.")
+                return False
+            app_dir = stage / "unpacked_app"
+            subprocess.run([sevenzip, "x", "-y", f"-o{app_dir}", str(payload)], **{**quiet, "check": True})
+            if not (app_dir / target.name).is_file():
+                print("Warning: Update does not contain the launcher; keeping the current one.")
+                return False
+            shutil.copytree(app_dir, target.parent, dirs_exist_ok=True)
+        os.utime(target, None)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Warning: Launcher update failed: {exc}")
+        return False
+    print(f"==> Launcher updated to {version}.")
+    return True
+
+
 def sync_client_configs(target_dir: Path) -> None:
     """
     Removes legacy invalid `dxvk.conf` keys and ensures `user.cfg` and `options.cfg`
@@ -3213,6 +3298,7 @@ def launch_official_launcher(
         if not launcher_exe or not Path(launcher_exe).is_file():
             sys.exit("Error: Uprising Launcher executable still not found after installation.")
 
+    apply_pending_launcher_update(cfg, launcher_exe)
     sync_discovered_launchers(cfg)
     if variant_arg:
         saved_default = normalize_launcher_variant(persisted_default_launcher)
@@ -3275,27 +3361,35 @@ def launch_official_launcher(
             umu_bin = resolve_umu_bin()
             if not umu_bin:
                 sys.exit("Error: 'umu-run' not found in PATH or ~/.local/bin (install umu-launcher or use '--runner wine').")
-            print(f"==> Launching via umu-run: {launcher_exe}")
+            while True:
+                print(f"==> Launching via umu-run: {launcher_exe}")
+                subprocess.run(
+                    [umu_bin, launcher_exe, *cli_flags],
+                    env=env,
+                    stdin=stdin_fd,
+                    stdout=stdout_fd,
+                    stderr=stderr_fd,
+                    check=False,
+                )
+                if not apply_pending_launcher_update(cfg, launcher_exe):
+                    break
+            return
+
+        wine_bin = resolve_wine_bin(cfg)
+        while True:
+            print(f"==> Launching via Wine ({wine_bin}): {launcher_exe}")
             subprocess.run(
-                [umu_bin, launcher_exe, *cli_flags],
+                [wine_bin, launcher_exe, *cli_flags],
                 env=env,
                 stdin=stdin_fd,
                 stdout=stdout_fd,
                 stderr=stderr_fd,
                 check=False,
             )
-            return
-
-        wine_bin = resolve_wine_bin(cfg)
-        print(f"==> Launching via Wine ({wine_bin}): {launcher_exe}")
-        subprocess.run(
-            [wine_bin, launcher_exe, *cli_flags],
-            env=env,
-            stdin=stdin_fd,
-            stdout=stdout_fd,
-            stderr=stderr_fd,
-            check=False,
-        )
+            # "Restart Launcher" closes the app; apply what it downloaded and reopen.
+            # Each pass needs a strictly newer version, so this cannot loop.
+            if not apply_pending_launcher_update(cfg, launcher_exe):
+                break
     finally:
         if log_fh is not None:
             log_fh.close()
