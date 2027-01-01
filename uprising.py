@@ -22,6 +22,8 @@ and launches via Wine (default), umu-run (Proton), or Lutris.
 #     - "Restart Launcher" never applying updates: Uprising's NSIS updater relies
 #       on PowerShell, which is only a stub under Wine. The wrapper now verifies
 #       the downloaded installer and unpacks it over the classic launcher itself.
+#     - The 7-Zip fallback download returned 404; it now comes from 7-Zip's GitHub
+#       releases.
 #
 # [2.4.0] - 2026-12-16
 #   Added:
@@ -194,7 +196,7 @@ __version__ = "2.4.1"
 
 # Upstream tool & runtime URLs
 WINE_PORTABLE_URL = "https://github.com/Kron4ek/Wine-Builds/releases/download/9.0/wine-9.0-staging-amd64.tar.xz"
-SEVENZIP_URL = "https://www.7-zip.org/a/7z2408-linux-x64.tar.xz"
+SEVENZIP_URL = "https://github.com/ip7z/7zip/releases/download/24.08/7z2408-linux-x64.tar.xz"
 OPENSSL11_URL = "https://archive.archlinux.org/packages/o/openssl-1.1/openssl-1.1-1.1.1.w-1-x86_64.pkg.tar.zst"
 UNSHIELD_URL = "https://archive.archlinux.org/packages/u/unshield/unshield-1.5.1-1-x86_64.pkg.tar.zst"
 

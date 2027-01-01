@@ -14,6 +14,9 @@ what was added. Newest first.
   only a stub. `uprising.py` now verifies the downloaded installer's checksum,
   unpacks it over the 32-bit Classic launcher and reopens it. The 64-bit Preview
   launcher is not covered.
+- The 7-Zip download that setup falls back on no longer existed (404), so setup
+  failed where 7-Zip wasn't already installed. It now comes from 7-Zip's GitHub
+  releases.
 
 ## [2.4.0] - 2026-12-16
 
